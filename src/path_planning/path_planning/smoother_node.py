@@ -8,6 +8,12 @@ from geometry_msgs.msg import PoseStamped
 
 
 class BSplineTrajectoryGenerator:
+    """Cubic B-Spline Trajectory Generator (MIL Listing 7).
+
+    Produces C^2 continuous trajectories [x, y, theta] parameterized
+    by arc length, ensuring smooth curvature and feasible non-holonomic kinematics.
+    """
+
     def __init__(self, degree: int = 3, num_samples: int = 200, resample_step: float = 0.25):
         self.degree = degree
         self.num_samples = num_samples
@@ -19,8 +25,19 @@ class BSplineTrajectoryGenerator:
 
         wps = np.array(waypoints, dtype=float)
 
+        # Remove consecutive duplicate or near-duplicate waypoints (< 1cm)
+        filtered = [wps[0]]
+        for pt in wps[1:]:
+            if np.linalg.norm(pt - filtered[-1]) > 1e-2:
+                filtered.append(pt)
+        wps = np.array(filtered, dtype=float)
+
+        if len(wps) < 2:
+            pts = np.repeat(wps[:1], self.num_samples, axis=0)
+            return np.hstack([pts, np.zeros((self.num_samples, 1))])
+
         # Compute cumulative distance along piecewise linear path
-        dists = np.sqrt(np.sum(np.diff(wps, axis=0)**2, axis=1))
+        dists = np.sqrt(np.sum(np.diff(wps, axis=0) ** 2, axis=1))
         cum_dist = np.insert(np.cumsum(dists), 0, 0.0)
         total_dist = cum_dist[-1]
 
@@ -36,14 +53,18 @@ class BSplineTrajectoryGenerator:
         resampled_y = np.interp(query_dists, cum_dist, wps[:, 1])
         resampled = np.column_stack([resampled_x, resampled_y])
 
+        # Degree cannot exceed number of points - 1
         k = min(self.degree, len(resampled) - 1)
-        # Small smoothing factor s ensures curve follows path tightly without sharp corner whipping
-        tck, u = splprep([resampled[:, 0], resampled[:, 1]], k=k, s=0.01)
+
+        # Fit B-Spline through resampled points
+        # s=0.001 keeps the curve tightly bound to the collision-free guide path
+        tck, u = splprep([resampled[:, 0], resampled[:, 1]], k=k, s=0.001)
 
         u_fine = np.linspace(0.0, 1.0, self.num_samples)
         x_fine, y_fine = splev(u_fine, tck)
         pts = np.column_stack([x_fine, y_fine])
 
+        # Compute analytical tangent headings from trajectory 1st derivatives
         dx, dy = splev(u_fine, tck, der=1)
         theta = np.arctan2(dy, dx)
 
@@ -67,7 +88,8 @@ class SmootherNode(Node):
         self.pub_smoothed_path = self.create_publisher(
             Path, '/smoothed_path', 10)
 
-        self.get_logger().info(f'SmootherNode (Cubic B-Spline, {num_samples} samples) initialized')
+        self.get_logger().info(
+            f'SmootherNode (Cubic B-Spline, {num_samples} samples) initialized')
 
     def path_callback(self, msg: Path):
         if not msg.poses:
@@ -99,7 +121,8 @@ class SmootherNode(Node):
             smoothed_msg.poses.append(ps)
 
         self.pub_smoothed_path.publish(smoothed_msg)
-        self.get_logger().info(f'Published /smoothed_path with {len(smoothed_msg.poses)} points')
+        self.get_logger().info(
+            f'Published /smoothed_path with {len(smoothed_msg.poses)} points')
 
 
 def main(args=None):

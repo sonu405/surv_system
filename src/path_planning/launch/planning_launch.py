@@ -47,8 +47,8 @@ def generate_launch_description():
         output='screen',
         parameters=[{
             'use_sim_time': use_sim_time,
-            'robot_radius': 0.05,
-            'safety_margin': 0,
+            'min_clearance': 0.18,
+            'safety_dist': 0.55,
             'goal_topic': '/goal_pose',
             'default_start_x': default_start_x,
             'default_start_y': default_start_y,
