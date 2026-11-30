@@ -45,6 +45,8 @@ def main():
     parser = argparse.ArgumentParser(description='Figure 28 Path & Smoother Visualizer (MIL Framework)')
     parser.add_argument('--start', nargs=2, type=float, default=[0.0, 0.0], help='Start (x, y) in meters')
     parser.add_argument('--goal', nargs=2, type=float, default=[2.71, -5.21], help='Goal (x, y) in meters')
+    parser.add_argument('--min-clearance', type=float, default=0.25, help='Minimum clearance in meters')
+    parser.add_argument('--safety-dist', type=float, default=0.85, help='Obstacle repulsion zone in meters')
     parser.add_argument('--output', type=str, default='path_visualization.png', help='Output image filename')
     parser.add_argument('--show', action='store_true', help='Show interactive matplotlib window')
     args = parser.parse_args()
@@ -73,15 +75,15 @@ def main():
 
     print(f'Loading map from: {map_yaml}')
     occ, meta = load_yaml_map(map_yaml)
-    grid_map = GridMap(occ, min_clearance=0.18, safety_dist=0.55)
+    grid_map = GridMap(occ, min_clearance=args.min_clearance, safety_dist=args.safety_dist)
 
     start_cell = grid_map.world_to_cell(args.start[0], args.start[1])
     goal_cell = grid_map.world_to_cell(args.goal[0], args.goal[1])
 
     if not grid_map.is_free(*start_cell):
-        start_cell = grid_map.find_nearest_free(*start_cell)
+        start_cell = grid_map.find_nearest_free(*start_cell, max_radius=120)
     if not grid_map.is_free(*goal_cell):
-        goal_cell = grid_map.find_nearest_free(*goal_cell)
+        goal_cell = grid_map.find_nearest_free(*goal_cell, max_radius=120)
 
     print(f'Planning from cell {start_cell} ({args.start}) to {goal_cell} ({args.goal})...')
     planner = AStarPlanner(grid_map)

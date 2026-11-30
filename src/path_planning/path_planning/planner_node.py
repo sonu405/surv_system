@@ -18,7 +18,7 @@ class GridMap:
     MOVES_4 = [(-1, 0), (1, 0), (0, -1), (0, 1)]
     MOVES_8 = MOVES_4 + [(-1, -1), (-1, 1), (1, -1), (1, 1)]
 
-    def __init__(self, occ_msg: OccupancyGrid, min_clearance: float = 0.18, safety_dist: float = 0.55):
+    def __init__(self, occ_msg: OccupancyGrid, min_clearance: float = 0.25, safety_dist: float = 0.85):
         self.resolution = occ_msg.info.resolution
         self.origin_x = occ_msg.info.origin.position.x
         self.origin_y = occ_msg.info.origin.position.y
@@ -47,7 +47,7 @@ class GridMap:
     def is_free(self, i: int, j: int) -> bool:
         return (0 <= i < self.W and 0 <= j < self.H and self.traversable[i, j])
 
-    def find_nearest_free(self, i: int, j: int, max_radius: int = 40):
+    def find_nearest_free(self, i: int, j: int, max_radius: int = 120):
         # Clamp initial search point to map bounds
         ci = max(0, min(self.W - 1, i))
         cj = max(0, min(self.H - 1, j))
@@ -213,10 +213,10 @@ class PlannerNode(Node):
         super().__init__('planner_node')
 
         # Safety clearance parameters:
-        # TurtleBot 4 radius = 0.17m. min_clearance=0.18m guarantees robot chassis never touches.
-        # safety_dist=0.55m creates a repulsion field pushing paths toward open corridors.
-        self.declare_parameter('min_clearance', 0.18)
-        self.declare_parameter('safety_dist', 0.55)
+        # TurtleBot 4 radius = 0.17m. min_clearance=0.25m guarantees robot chassis never touches.
+        # safety_dist=0.85m creates an obstacle repulsion potential field pushing paths toward open space.
+        self.declare_parameter('min_clearance', 0.25)
+        self.declare_parameter('safety_dist', 0.85)
         self.declare_parameter('goal_topic', '/goal_pose')
         self.declare_parameter('default_start_x', 0.0)
         self.declare_parameter('default_start_y', 0.0)

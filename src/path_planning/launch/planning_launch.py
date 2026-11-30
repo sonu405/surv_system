@@ -15,6 +15,8 @@ def generate_launch_description():
     use_rviz = LaunchConfiguration('use_rviz')
     default_start_x = LaunchConfiguration('default_start_x')
     default_start_y = LaunchConfiguration('default_start_y')
+    min_clearance = LaunchConfiguration('min_clearance')
+    safety_dist = LaunchConfiguration('safety_dist')
 
     declare_sim_time_arg = DeclareLaunchArgument(
         'use_sim_time',
@@ -40,6 +42,18 @@ def generate_launch_description():
         description='Fallback starting Y position in meters (inside arena)'
     )
 
+    declare_min_clearance_arg = DeclareLaunchArgument(
+        'min_clearance',
+        default_value='0.25',
+        description='Minimum obstacle clearance in meters (hard constraint)'
+    )
+
+    declare_safety_dist_arg = DeclareLaunchArgument(
+        'safety_dist',
+        default_value='0.85',
+        description='Obstacle repulsion safety zone in meters (potential field)'
+    )
+
     planner_node = Node(
         package='path_planning',
         executable='planner_node',
@@ -47,8 +61,8 @@ def generate_launch_description():
         output='screen',
         parameters=[{
             'use_sim_time': use_sim_time,
-            'min_clearance': 0.18,
-            'safety_dist': 0.55,
+            'min_clearance': min_clearance,
+            'safety_dist': safety_dist,
             'goal_topic': '/goal_pose',
             'default_start_x': default_start_x,
             'default_start_y': default_start_y,
@@ -82,6 +96,8 @@ def generate_launch_description():
         declare_use_rviz_arg,
         declare_start_x_arg,
         declare_start_y_arg,
+        declare_min_clearance_arg,
+        declare_safety_dist_arg,
         planner_node,
         smoother_node,
         rviz_node,

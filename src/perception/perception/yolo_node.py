@@ -34,9 +34,12 @@ class YoloNode(Node):
         self.last_goal_time = None
         self.goal_cooldown = 15.0  # sim seconds between goals
 
-        # Fixed map-frame goal for the detected person
-        self.target_x = -14.0
-        self.target_y = 0.50
+        # Configurable map-frame goal for the detected person in the surveillance arena
+        # Actor waypoint in arena: (-1.0, 0.50)
+        self.declare_parameter('target_x', -1.0)
+        self.declare_parameter('target_y', 0.50)
+        self.target_x = float(self.get_parameter('target_x').value)
+        self.target_y = float(self.get_parameter('target_y').value)
 
         # ---------- Subscribers ----------
         self.create_subscription(
