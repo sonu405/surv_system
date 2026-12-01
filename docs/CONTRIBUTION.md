@@ -187,3 +187,12 @@ ROS topic	Type	What it is
 What the robot subscribes to (ROS to Gazebo)
 ROS topic	Type	What it does
 /cmd_vel	geometry_msgs/msg/TwistStamped
+
+
+# Homography
+A homography is a 3x3 projection matrix H that maps any pixel coordinates (u,v) in an image to a real world 
+coordinate (x,y) on a flat plane (the floor) .
+
+For computing H, we need four corresponding point pairs — four pixels whose
+real-world map coordinates are known. OpenCV then solves for the 3 × 3 matrix
+automatically using the RANSAC algorithm.
