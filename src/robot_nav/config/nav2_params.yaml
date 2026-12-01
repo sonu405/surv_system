@@ -1,5 +1,9 @@
 amcl:
   ros__parameters:
+    base_frame_id: "base_link"
+    odom_frame_id: "odom"
+    global_frame_id: "map"
+    scan_topic: "scan"
     use_sim_time: false
     set_initial_pose: true
     initial_pose:
