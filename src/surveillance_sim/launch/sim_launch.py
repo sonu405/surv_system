@@ -22,6 +22,7 @@ def generate_launch_description():
     pkg_ros_gz_sim = get_package_share_directory('ros_gz_sim')
     pkg_tb4_sim = get_package_share_directory('nav2_minimal_tb4_sim')
     pkg_tb4_desc = get_package_share_directory('nav2_minimal_tb4_description')
+    pkg_planning = get_package_share_directory('path_planning')
 
     world_file = os.path.join(pkg_sim, 'worlds', 'surveillance_arena.world')
     robot_xacro = os.path.join(pkg_tb4_desc, 'urdf', 'standard', 'turtlebot4.urdf.xacro')
@@ -89,10 +90,18 @@ def generate_launch_description():
         parameters=[{'use_sim_time': True}],
     )
 
+    path_planning = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(pkg_planning, 'launch', 'planning_launch.py')
+        ),
+        launch_arguments={'use_sim_time': 'true'}.items()
+    )
+
     return LaunchDescription([
         gazebo,
         camera_bridge,
         robot_state_publisher,
         TimerAction(period=SPAWN_DELAY, actions=[spawn_robot]),
         yolo_node,
+        path_planning,
     ])
