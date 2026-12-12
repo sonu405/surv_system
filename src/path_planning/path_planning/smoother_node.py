@@ -3,8 +3,11 @@ from scipy.interpolate import splprep, splev
 
 import rclpy
 from rclpy.node import Node
-from nav_msgs.msg import Path
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from nav_msgs.msg import OccupancyGrid, Path
 from geometry_msgs.msg import PoseStamped
+
+from .planner_node import GridMap
 
 
 class BSplineTrajectoryGenerator:
@@ -19,7 +22,7 @@ class BSplineTrajectoryGenerator:
         self.num_samples = num_samples
         self.resample_step = resample_step
 
-    def generate(self, waypoints: np.ndarray) -> np.ndarray:
+    def generate(self, waypoints: np.ndarray, *, smoothing: float = 0.001) -> np.ndarray:
         if len(waypoints) < 2:
             return np.hstack([waypoints, np.zeros((len(waypoints), 1))])
 
@@ -56,13 +59,15 @@ class BSplineTrajectoryGenerator:
         # Degree cannot exceed number of points - 1
         k = min(self.degree, len(resampled) - 1)
 
-        # Fit B-Spline through resampled points
-        # s=0.001 keeps the curve tightly bound to the collision-free guide path
-        tck, u = splprep([resampled[:, 0], resampled[:, 1]], k=k, s=0.001)
+        # Give the endpoints extra weight so rounding the corners keeps the goal.
+        weights = np.ones(len(resampled))
+        weights[[0, -1]] = 100.0
+        tck, _ = splprep(resampled.T, w=weights, k=k, s=smoothing)
 
         u_fine = np.linspace(0.0, 1.0, self.num_samples)
         x_fine, y_fine = splev(u_fine, tck)
         pts = np.column_stack([x_fine, y_fine])
+        pts[[0, -1]] = wps[[0, -1]]
 
         # Compute analytical tangent headings from trajectory 1st derivatives
         dx, dy = splev(u_fine, tck, der=1)
@@ -77,33 +82,77 @@ class SmootherNode(Node):
 
         self.declare_parameter('degree', 3)
         self.declare_parameter('num_samples', 200)
+        self.declare_parameter('smoothing', 0.001)
+        self.declare_parameter('min_clearance', 0.25)
+        self.clearance_grid = None
+        self.pending_path = None
 
         degree = self.get_parameter('degree').value
         num_samples = self.get_parameter('num_samples').value
 
         self.generator = BSplineTrajectoryGenerator(degree=degree, num_samples=num_samples)
 
+        path_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.sub_path = self.create_subscription(
-            Path, '/planned_path', self.path_callback, 10)
+            Path, '/planned_path', self.path_callback, path_qos)
+        self.map_sub = self.create_subscription(OccupancyGrid, '/map', self.on_map, path_qos)
         self.pub_smoothed_path = self.create_publisher(
-            Path, '/smoothed_path', 10)
+            Path, '/smoothed_path', path_qos)
 
         self.get_logger().info(
             f'SmootherNode (Cubic B-Spline, {num_samples} samples) initialized')
 
+    def on_map(self, msg: OccupancyGrid):
+        self.clearance_grid = GridMap(
+            msg, min_clearance=self.get_parameter('min_clearance').value)
+
+        if self.pending_path is not None:
+            self.path_callback(self.pending_path)
+
+    def smooth_clear_route(self, points):
+        grid = self.clearance_grid
+        preferred = max(0.0, self.get_parameter('smoothing').value)
+        for smoothing in dict.fromkeys((preferred, preferred / 4.0, 0.001, 0.0)):
+            try:
+                curve = self.generator.generate(points, smoothing=smoothing)
+            except (ValueError, TypeError):
+                continue
+            if all(grid.segment_is_free(start, end) for start, end in
+                   zip(curve[:-1, :2], curve[1:, :2])):
+                self.get_logger().info(f'Accepted spline with smoothing={smoothing:g}')
+                return curve
+
+        if all(grid.segment_is_free(start, end) for start, end in zip(points, points[1:])):
+            self.get_logger().warning('Spline reduced obstacle clearance; following the planned polyline.')
+            segments = []
+            for start, end in zip(points, points[1:]):
+                delta = end - start
+                count = int(np.ceil(np.linalg.norm(delta) / 0.05))
+                if count:
+                    samples = np.linspace(start, end, count, endpoint=False)
+                    segments.extend(np.column_stack([
+                        samples, np.full(count, np.arctan2(delta[1], delta[0])),
+                    ]))
+            if segments:
+                segments.append((*points[-1], segments[-1][2]))
+                return np.asarray(segments)
+
+        self.get_logger().warning('No route satisfies map clearance; stopping.')
+        return np.empty((0, 3))
+
     def path_callback(self, msg: Path):
-        if not msg.poses:
-            self.get_logger().warning('Received empty planned path.')
+        if len(msg.poses) >= 2 and self.clearance_grid is None:
+            self.pending_path = msg
             return
 
-        points = np.array([[p.pose.position.x, p.pose.position.y] for p in msg.poses])
-        self.get_logger().info(f'Smoothing path with {len(points)} waypoints...')
-
-        try:
-            traj = self.generator.generate(points)
-        except Exception as e:
-            self.get_logger().error(f'B-Spline smoothing failed: {e}')
-            return
+        self.pending_path = None
+        traj = np.empty((0, 3))
+        if len(msg.poses) >= 2:
+            points = np.array([[p.pose.position.x, p.pose.position.y] for p in msg.poses])
+            try:
+                traj = self.smooth_clear_route(points)
+            except (ValueError, TypeError) as e:
+                self.get_logger().error(f'B-Spline smoothing failed: {e}')
 
         smoothed_msg = Path()
         smoothed_msg.header = msg.header
@@ -130,11 +179,11 @@ def main(args=None):
     node = SmootherNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

@@ -18,6 +18,7 @@ def generate_launch_description():
 
     # Capture configurations
     use_sim_time = LaunchConfiguration('use_sim_time')
+    map_yaml = LaunchConfiguration('map_yaml')
 
 
     # This is the node from nav2 which we must run. It uploads the saved map on /map which acts as input 
@@ -29,7 +30,7 @@ def generate_launch_description():
         output='screen',
         parameters=[
             default_nav2_params,
-            {'yaml_filename': default_map, 'use_sim_time': use_sim_time}
+            {'yaml_filename': map_yaml, 'use_sim_time': use_sim_time}
         ],
    )
 
@@ -62,6 +63,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         declare_sim_time_arg,
+        DeclareLaunchArgument('map_yaml', default_value=default_map),
         map_server_node,
         amcl_node,
         lifecycle_manager_node

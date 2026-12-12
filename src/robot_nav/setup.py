@@ -36,6 +36,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'simple_map_publisher = robot_nav.simple_map_publisher:main',
         ],
     },
 )

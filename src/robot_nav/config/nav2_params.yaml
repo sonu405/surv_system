@@ -1,13 +1,23 @@
 amcl:
   ros__parameters:
-    base_frame_id: "base_link"
-    odom_frame_id: "odom"
-    global_frame_id: "map"
-    scan_topic: "scan"
-    use_sim_time: false
+    use_sim_time: true
+    base_frame_id: base_link
+    odom_frame_id: odom
+    global_frame_id: map
+    scan_topic: scan
+    robot_model_type: nav2_amcl::DifferentialMotionModel
+    laser_model_type: likelihood_field
+    min_particles: 500
+    max_particles: 2000
+    max_beams: 60
+    update_min_d: 0.05
+    update_min_a: 0.05
+    transform_tolerance: 1.0
+    tf_broadcast: true
     set_initial_pose: true
+    # The saved map origin is relative to the robot's initial spawn pose.
     initial_pose:
       x: 0.0
       y: 0.0
       z: 0.0
-      yaw: 0.0   # In radians (e.g., 1.5708 for 90 degrees)
+      yaw: 0.0

@@ -17,3 +17,14 @@ fi
 
 # Only exists after a colcon build
 [ -f "$_DIR/install/setup.bash" ] && source "$_DIR/install/setup.bash"
+
+# Optional project-local Nav2 packages, installed when system sudo is unavailable.
+_NAV_PREFIX="$_DIR/.ros-deps/root/opt/ros/lyrical"
+if [ -d "$_NAV_PREFIX/share/ament_index" ]; then
+    export AMENT_PREFIX_PATH="$_NAV_PREFIX:${AMENT_PREFIX_PATH:-}"
+    export CMAKE_PREFIX_PATH="$_NAV_PREFIX:${CMAKE_PREFIX_PATH:-}"
+    export LD_LIBRARY_PATH="$_NAV_PREFIX/lib:$_DIR/.ros-deps/root/usr/lib:$_DIR/.ros-deps/root/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+    export PYTHONPATH="$_NAV_PREFIX/lib/python3.14/site-packages:${PYTHONPATH:-}"
+    export PATH="$_NAV_PREFIX/bin:$PATH"
+fi
+unset _NAV_PREFIX

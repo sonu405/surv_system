@@ -64,6 +64,8 @@ def generate_launch_description():
             'min_clearance': min_clearance,
             'safety_dist': safety_dist,
             'goal_topic': '/goal_pose',
+            'load_fallback_map': False,
+            'require_localization': True,
             'default_start_x': default_start_x,
             'default_start_y': default_start_y,
         }]
@@ -78,6 +80,8 @@ def generate_launch_description():
             'use_sim_time': use_sim_time,
             'degree': 3,
             'num_samples': 200,
+            'smoothing': 0.25,
+            'min_clearance': min_clearance,
         }]
     )
 

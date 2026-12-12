@@ -2,6 +2,11 @@
 <sdf version="1.6">
   <world name="surveillance_arena">
 
+    <physics name="surveillance_physics" type="ignored">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
     <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
     <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
     <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
@@ -338,6 +343,19 @@
           </material>
         </visual>
       </link>
+      <link name="height_ref">
+        <pose>-3.500 -4.000 0.900 0 0.0000 0.0000</pose>
+        <collision name="height_ref_col">
+          <geometry><box><size>0.100 0.100 1.800</size></box></geometry>
+        </collision>
+        <visual name="height_ref_vis">
+          <geometry><box><size>0.100 0.100 1.800</size></box></geometry>
+          <material>
+            <ambient>1.0 0.0 0.0 1</ambient>
+            <diffuse>1.0 0.0 0.0 1</diffuse>
+          </material>
+        </visual>
+      </link>
     </model>
 
     
@@ -362,7 +380,7 @@
         </visual>
         <sensor type="camera" name="cam_pillar_north_sensor">
           <topic>cam_pillar_north/image</topic>
-          <update_rate>20.0</update_rate>
+          <update_rate>10.0</update_rate>
           <camera name="head">
             <horizontal_fov>1.22</horizontal_fov>
             <image>
@@ -399,7 +417,7 @@
         </visual>
         <sensor type="camera" name="cam_shed_sw_sensor">
           <topic>cam_shed_sw/image</topic>
-          <update_rate>20.0</update_rate>
+          <update_rate>10.0</update_rate>
           <camera name="head">
             <horizontal_fov>1.22</horizontal_fov>
             <image>
@@ -436,7 +454,7 @@
         </visual>
         <sensor type="camera" name="cam_building_se_sensor">
           <topic>cam_building_se/image</topic>
-          <update_rate>20.0</update_rate>
+          <update_rate>10.0</update_rate>
           <camera name="head">
             <horizontal_fov>1.22</horizontal_fov>
             <image>
@@ -463,17 +481,26 @@
         <scale>1.0</scale>
         <interpolate_x>true</interpolate_x>
       </animation>
+      <animation name="standing">
+        <filename>https://fuel.gazebosim.org/1.0/Mingfei/models/actor/tip/files/meshes/stand.dae</filename>
+        <scale>1.0</scale>
+      </animation>
       <script>
         <loop>true</loop>
+        <delay_start>0.0</delay_start>
         <auto_start>true</auto_start>
-        <trajectory id="0" type="walking">
-          <waypoint><time>0.0</time><pose>-2.5 -4.0 1.0 0 0 0.5</pose></waypoint>
-          <waypoint><time>4.0</time><pose>1.5 -1.5 1.0 0 0 0.8</pose></waypoint>
-          <waypoint><time>8.0</time><pose>2.5 2.0 1.0 0 0 2.5</pose></waypoint>
-          <waypoint><time>12.0</time><pose>-1.0 0.5 1.0 0 0 -1.8</pose></waypoint>
-          <waypoint><time>16.0</time><pose>-2.5 -4.0 1.0 0 0 -1.0</pose></waypoint>
+        <trajectory id="0" type="standing">
+          <waypoint><time>0.000</time><pose>-1.2000 1.7000 1.0 0 0 0.0000</pose></waypoint>
+          <waypoint><time>5.000</time><pose>-1.2000 1.7000 1.0 0 0 0.0000</pose></waypoint>
         </trajectory>
       </script>
+      <plugin filename="gz-sim-python-system-loader-system"
+              name="gz::sim::systems::PythonSystemLoader">
+        <module_name>surveillance_sim.actor_motion</module_name>
+        <first_x>-1.2</first_x><first_y>1.7</first_y>
+        <second_x>1.2</second_x><second_y>1.7</second_y>
+        <height>1.0</height>
+      </plugin>
     </actor>
 
   </world>

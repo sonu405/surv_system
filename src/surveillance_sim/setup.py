@@ -15,7 +15,7 @@ setup(
         (os.path.join('share', package_name, 'launch'),
             glob('launch/*.py')),
         (os.path.join('share', package_name, 'worlds'),
-            glob('worlds/*.world')),
+            glob('worlds/*.world') + glob('worlds/*.yaml') + ['worlds/arena_nav.png']),
     ],
     package_data={'': ['py.typed']},
     install_requires=['setuptools'],
@@ -31,6 +31,8 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'reset_robot = surveillance_sim.reset_robot:main',
+            'navigation_cycle = surveillance_sim.navigation_cycle:main',
         ],
     },
 )

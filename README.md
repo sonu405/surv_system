@@ -1,85 +1,149 @@
-# How to run
+# Sentinel surveillance simulation
 
-## Prerequisites
+Sentinel uses Gazebo to simulate a surveillance camera, a walking person, and a TurtleBot 4. ROS 2 handles video, detection, localization, planning, and robot control. The Flutter Linux dashboard starts those services and displays their live data through rosbridge.
 
-- ROS 2 Lyrical with `ros_gz_sim`, `ros_gz_bridge` and Gazebo (Jetty) installed, at `/opt/ros/lyrical`
-- A display available if you want the Gazebo GUI and the YOLO window (inside a container, pass through X11/Wayland)
-- Python 3 with `venv`
+## Repository layout
 
-## First time only
+| Location | Role |
+| --- | --- |
+| [`surveillance_dashboard/`](surveillance_dashboard/) | Flutter dashboard and its Linux launch script |
+| [`src/surveillance_sim/`](src/surveillance_sim/) | Gazebo world, camera bridge, automatic person visits, and robot reset |
+| [`src/perception/`](src/perception/) | YOLO inference, activity labels, and camera-to-map coordinates |
+| [`src/robot_nav/`](src/robot_nav/) | Map server, AMCL localization, and TurtleBot navigation configuration |
+| [`src/path_planning/`](src/path_planning/) | A* planner and collision-checked B-spline smoothing |
+| [`src/control/`](src/control/) | MPC path follower and lidar-based velocity guard |
+| [`docs/`](docs/) | Project notes and design material |
+
+## Set up a Linux development machine
+
+Use a Linux desktop session with a working graphics stack. The project uses ROS 2 Lyrical at `/opt/ros/lyrical`, Gazebo Jetty, and the system Python interpreter that ROS was built against. The tested dashboard toolchain is Flutter 3.50 with Dart 3.14. Run `flutter doctor -v` and confirm that `flutter devices` lists Linux. [Flutter Linux setup](https://docs.flutter.dev/platform-integration/linux/setup)
+
+On Ubuntu with ROS Lyrical and its package sources configured, install the workspace setup tools and rosbridge:
+
+```bash
+sudo apt install python3-venv python3-rosdep ros-lyrical-rosbridge-server
+```
+
+Install the ROS dependencies from the workspace manifests. If this is the machine's first use of rosdep, run `sudo rosdep init` once before updating. Run the following from the repository root:
+
+```bash
+source /opt/ros/lyrical/setup.bash
+rosdep update
+rosdep install --from-paths src --ignore-src --rosdistro lyrical -y
+```
+
+The main runtime dependencies include `ros_gz_sim`, `ros_gz_bridge`, `ros_gz_image`, `compressed_image_transport`, `cv_bridge`, the TurtleBot 4 simulator and description, and the Nav2 map server, AMCL, and lifecycle manager. If rosdep cannot resolve a key, install the corresponding Lyrical package and verify it with `ros2 pkg prefix`.
+
+### Build the ROS workspace
+
+Run this once from the repository root:
 
 ```bash
 ./setup.sh
 ```
 
-This creates `.venv` (with access to the system ROS packages), installs `requirements.txt`, installs `colcon` into the venv, generates the world file and builds the workspace. It takes a few minutes because of PyTorch.
+Setup creates a project virtual environment with access to the system ROS Python packages, installs the Python requirements, generates the world and map assets, and builds a symlink install. Keep the computer online for the initial Python and Flutter dependency downloads and for Gazebo Fuel's person meshes on the first simulation launch.
 
-## Every session
-
-Run these in **every new terminal** (`source`, not `./`):
+The detector expects `models/yolov8n.pt` at the workspace root. For an offline run, place a compatible YOLOv8n weights file there in advance. To load it using Ultralytics during setup while online, run:
 
 ```bash
 source env.sh
+mkdir -p models
+python -c 'from ultralytics import YOLO; YOLO("models/yolov8n.pt")'
 ```
 
-You should see `(.venv)` in your prompt. If `env.sh` prints a warning about `colcon`, see Troubleshooting.
+## Run the dashboard
 
-## After changing code
+From the repository root:
+
+```bash
+./surveillance_dashboard/run_dashboard.sh
+```
+
+The script locates the parent ROS workspace and runs Flutter on Linux. The dashboard starts rosbridge and the simulation, then connects to rosbridge at `ws://127.0.0.1:9090`. In **Launcher**, inspect each service's console when startup is slow. Use **Stop my processes** before closing the dashboard. Services started in a terminal can be stopped with Ctrl+C in that terminal.
+
+To point a standalone dashboard at a different ROS workspace, use the **ROS workspace** edit button in **Launcher** or set `SURVEILLANCE_ROS_WORKSPACE` to the absolute directory containing `env.sh` before running the script.
+
+### Run the ROS processes directly
+
+Use a Bash shell for the ROS commands. From the repository root:
 
 ```bash
 source env.sh
-colcon build --symlink-install
-source env.sh        # pick up the new install/
+ros2 launch surveillance_sim sim_launch.py gui:=false
 ```
 
-Always build from a terminal where `env.sh` was sourced. Building with the system `colcon` bakes the wrong Python into the nodes, and they crash with `No module named 'ultralytics'`.
-
-## Run the system
+The headless mode still renders the surveillance camera. Omit `gui:=false` to open the Gazebo window. To connect the Flutter dashboard to a manually started simulation, start rosbridge in a second terminal after sourcing `env.sh`:
 
 ```bash
-source env.sh
-ros2 launch surveillance_sim sim_launch.py
+ros2 launch rosbridge_server rosbridge_websocket_launch.xml
 ```
 
-This starts three things: Gazebo with the arena, the camera bridge (`ros_gz_bridge`) and the YOLO node. Check it in a second terminal (run `source env.sh` there too):
+## How the system works
 
-```bash
-ros2 topic list | grep -E "image|person|goal"
-ros2 topic hz /surveillance_camera/image_raw
-ros2 topic echo /person_activity
-```
+1. **Video and detection.** Gazebo renders the overhead camera. `ros_gz_image` publishes JPEG frames on `/dashboard_camera/image/compressed`, which YOLO and Flutter both read. YOLO publishes annotated frames on `/yolo/annotated/compressed` and labels on `/person_activity`. Camera calibration projects the bottom of the detected person box onto the arena floor. The resulting live map point is published on `/person_map`.
+2. **Localization and planning.** Nav2 publishes the occupancy grid on `/map` and AMCL estimates the robot's pose. A* plans around obstacles and publishes `/planned_path`. The smoother publishes `/smoothed_path` after checking that the spline clears obstacles. The MPC follower requests velocity and the velocity guard checks lidar, map clearance, and recent measurements before publishing `/cmd_vel`.
+3. **Automatic visits.** The person starts at map position **(6.8, 4.7) m**. The robot follows a route to a point about 1.5 m south of the person. When the controller confirms arrival, Gazebo moves the person to **(9.2, 4.7) m** and the person stands there. The robot waits for the stop, approaches again, then returns to its starting point at **(0, 0) m**. The Map page displays the person's location and the robot's approach goal separately.
+4. **Dashboard controls.** The Map page shows planned and smoothed paths, estimated robot location, and measured speed. Enter a speed limit and apply it to change the controller setting. A speed of zero pauses driving. Gazebo and the velocity guard can reduce the measured speed below the requested limit. **Set navigation goal** switches to manual navigation. **Reset robot** clears the route and returns the robot to its original pose for manual testing. Restart the simulation to run the automatic sequence again.
 
-## Regenerating the world
-
-The world file is generated by a script. After editing `generate_world.py`:
-
-```bash
-python3 src/surveillance_sim/scripts/generate_world.py
-colcon build --symlink-install
-```
+The stop coordinates are set by `ACTOR_STAND_XY` and `ACTOR_SECOND_XY` in [the world generator](src/surveillance_sim/scripts/generate_world.py). They are Gazebo world coordinates. After editing them, regenerate the assets and restart the simulation. Keep the lane south of each stop clear for the robot's approach.
 
 ## Troubleshooting
 
-| Symptom | Cause and fix |
-|---|---|
-| `No module named 'ultralytics'` when the node starts | Built with the wrong `colcon`. Run `source env.sh`, then `rm -rf build install log` and rebuild. Check with `head -1 install/perception/lib/perception/yolo_surveillance`, which must point into `.venv`. |
-| `env.sh: WARNING: colcon is not the venv's` | Run `pip install --ignore-installed colcon-common-extensions`, then `hash -r`. |
-| `_ARRAY_API not found` | NumPy version clash with `cv_bridge`. Run `pip install "numpy<2"`. |
-| `Could not load the Qt platform plugin "xcb"` | Run `unset QT_QPA_PLATFORM_PLUGIN_PATH` before launching. |
-| Gazebo starts but there are no camera topics | Check the Gazebo terminal for `ogre2` / rendering errors. |
-| Walking actor is missing | The mesh downloads from Fuel on first launch, so it needs internet once. |
-| Stale world after regenerating | Rebuild with `colcon build --symlink-install`. |
+| Symptom | Check and fix |
+| --- | --- |
+| Dashboard says **Reconnecting** with rosbridge running | Open **Launcher → ROSBridge WebSocket** and check for a startup error. Run `ss -ltnp 'sport = :9090'` to see who owns port 9090. The dashboard retries after rosbridge comes online. Stop a leftover project instance before starting a fresh one. |
+| **Waiting for the map publisher** or the robot stays unlocalized | Check the Simulation log for `map_server` and `amcl` errors. After sourcing `env.sh`, run `ros2 topic echo /map --once --qos-durability transient_local` and `ros2 topic echo /amcl_pose --once`. Give the TurtleBot time to spawn and begin sending lidar and odometry. |
+| **Localization at the spawn timed out** after clicking Reset | Wait for fresh lidar and odometry, then check `ros2 run tf2_ros tf2_echo map base_link`. Retry Reset when the transform is available. If AMCL is still missing, restart the simulation and check its localization logs. |
+| Raw camera works but YOLO stays on **Waiting for YOLO** | Check the Simulation log for imports, weights, or rendering errors. The detector and dashboard should both use `/dashboard_camera/image/compressed`. Run `ros2 topic info /yolo/annotated/compressed -v` to see whether the detector is publishing. |
+| `ModuleNotFoundError` for `ultralytics` or `scipy` despite installing it | Check the first line of `install/perception/lib/perception/yolo_surveillance` and `install/path_planning/lib/path_planning/planner_node`. They should point into the current project's `.venv`. Rebuild with the virtual environment's colcon as described below. |
+| The Gazebo window closes or Qt reports an `xcb` error | Try the direct headless launch with `gui:=false`. If video and ROS topics still work, check the graphics session and the Gazebo GUI log. If the server also exits, check the first Gazebo error, then source `env.sh` and run `gz sim --version` to verify the Gazebo installation. |
+| Person is missing from an otherwise working camera feed | Check the Gazebo log for Fuel mesh download errors. Run once with working internet access so Gazebo can cache the walking and standing meshes. |
+| Person appears to stay still after the robot slows down | Check `ros2 topic echo /surveillance_cycle/state --qos-durability transient_local` and `ros2 topic echo /mpc_path_follower/state --qos-durability transient_local`. The person moves when the first automatic arrival is confirmed. The approach goal now sits on the clear side of the person to avoid stopping short at the lidar guard. A manually selected goal takes over the automatic sequence. |
+| Flutter reports C++ headers or a Linux toolchain error | Run `flutter doctor -v`. Install the required Linux desktop development packages. The run script selects GCC 15 on the configured Ubuntu host when it is present and `CXXFLAGS` is unset. |
+| ROS reports Fast DDS shared-memory lock errors and live topics are missing | First stop any orphaned project processes and retry. For a local Fast DDS run, `FASTDDS_BUILTIN_TRANSPORTS=UDPv4 ./surveillance_dashboard/run_dashboard.sh` uses UDP. Apply the same setting to both terminals if you start rosbridge and the simulation manually. |
 
-## Rules for contributors
-
-- Never commit `.venv/`, `build/`, `install/` or `log/`. The built launchers contain absolute paths, so each person builds their own.
-- After moving or renaming the project folder, delete `.venv`, `build`, `install` and `log` and rerun `./setup.sh`.
-- New Python dependencies go in `requirements.txt`, not into your own environment.
-
-# Useful commands
-
-Create a new package:
+Useful topic checks after sourcing `env.sh`:
 
 ```bash
-ros2 pkg create --build-type ament_python pkg_name --dependencies rclpy sensor_msgs cv_bridge
+ros2 topic hz /dashboard_camera/image/compressed
+ros2 topic echo /person_activity --once
+ros2 topic echo /person_map --once
+ros2 topic info /planned_path
+ros2 topic info /smoothed_path
+```
+
+## Rebuild after changes
+
+With a Bash shell at the repository root, source the project environment and use the virtual environment's colcon. Limit package discovery to the ROS source directory.
+
+```bash
+source env.sh
+./.venv/bin/colcon build --base-paths src --symlink-install
+```
+
+Restart the services after Python or launch file edits. Rebuild after adding packages, changing package installation rules, or updating generated assets on a regular install. To regenerate the Gazebo world, camera calibration, and navigation map after editing the generator, run:
+
+```bash
+source env.sh
+python src/surveillance_sim/scripts/generate_world.py
+./.venv/bin/colcon build --base-paths src --symlink-install
+```
+
+If a previous build used the wrong Python, stop the project, move the old `build/` and `install/` directories aside, and rebuild in a fresh Bash shell with `/opt/ros/lyrical/setup.bash` and `.venv/bin/activate` sourced. If the colcon executable is missing from `.venv/bin`, install it there with `python -m pip install --ignore-installed colcon-common-extensions` while the environment is active. Build a fresh virtual environment and ROS install after moving the checkout to a different path, since the generated launchers contain absolute interpreter paths.
+
+## Run tests
+
+From the repository root:
+
+```bash
+source env.sh
+python -m pytest -q src/surveillance_sim/test/test_navigation_map.py src/control/test/test_velocity_guard.py src/path_planning/test/test_pipeline.py
+```
+
+In the dashboard directory:
+
+```bash
+flutter pub get
+flutter test
 ```

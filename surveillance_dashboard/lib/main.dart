@@ -1,0 +1,1747 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' show AppExitResponse;
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+void main() => runApp(const SurveillanceDashboard());
+
+const bg = Color(0xFFF3F5FA);
+const panel = Color(0xFFFFFFFF);
+const panelAlt = Color(0xFFE9EDF6);
+const edge = Color(0xFFDDE3EE);
+const ink = Color(0xFF19243B);
+const muted = Color(0xFF64748B);
+const mint = Color(0xFF4F46E5);
+const yellow = Color(0xFF996100);
+const red = Color(0xFFCE394F);
+const sky = Color(0xFF007E9E);
+const smoothRouteColor = Color(0xFF137A52);
+const personMarkColor = Color(0xFF9A5600);
+const robotController = '/mpc_path_follower';
+
+const topicTypes = {
+  '/dashboard_camera/image/compressed': 'sensor_msgs/msg/CompressedImage',
+  '/person_activity': 'std_msgs/msg/String',
+  '/person_map': 'geometry_msgs/msg/PointStamped',
+  '/goal_pose': 'geometry_msgs/msg/PoseStamped',
+  '/manual_goal_pose': 'geometry_msgs/msg/PoseStamped',
+  '/map': 'nav_msgs/msg/OccupancyGrid',
+  '/amcl_pose': 'geometry_msgs/msg/PoseWithCovarianceStamped',
+  '/odom': 'nav_msgs/msg/Odometry',
+  '$robotController/state': 'std_msgs/msg/String',
+  '/surveillance_cycle/state': 'std_msgs/msg/String',
+  '/planned_path': 'nav_msgs/msg/Path',
+  '/smoothed_path': 'nav_msgs/msg/Path',
+  '/yolo/annotated/compressed': 'sensor_msgs/msg/CompressedImage',
+};
+final topics = topicTypes.keys.toList(growable: false);
+
+const retainedTopics = {
+  '/map', '/planned_path', '/smoothed_path', '$robotController/state', '/surveillance_cycle/state',
+};
+
+const topicDescriptions = {
+  '/dashboard_camera/image/compressed': 'Live surveillance camera',
+  '/person_activity': 'Published when a person is detected',
+  '/person_map': 'Live camera estimate in map coordinates',
+  '/goal_pose': 'Latest robot navigation target from YOLO or the map control',
+  '/manual_goal_pose': 'Latest goal selected on the navigation map',
+  '/map': 'Static map retained for navigation',
+  '/amcl_pose': 'Last AMCL estimate; updates as the robot moves',
+  '/odom': 'Measured robot motion',
+  '$robotController/state': 'Route follower state',
+  '/surveillance_cycle/state': 'Automatic person visits and return to spawn',
+  '/planned_path': 'Latest route from the localized robot to the navigation goal',
+  '/smoothed_path': 'Latest route sent to the robot controller',
+  '/yolo/annotated/compressed': 'Camera frames with YOLO detections',
+};
+
+String topicStatus(String topic, DateTime? seen, DateTime now, bool connected) {
+  if (!connected) return 'DISCONNECTED';
+  if (topic == '/amcl_pose') return seen == null ? 'WAITING' : 'LOCALIZED';
+  if (retainedTopics.contains(topic) || topic == '/goal_pose') {
+    return seen == null ? 'WAITING' : 'AVAILABLE';
+  }
+  if (seen != null && now.difference(seen) < const Duration(seconds: 5)) {
+    return 'LIVE';
+  }
+  if (topic == '/person_activity') return 'IDLE';
+  return seen == null ? 'WAITING' : 'DELAYED';
+}
+
+const pages = <(String, IconData)>[
+  ('Overview', Icons.space_dashboard_rounded),
+  ('Launcher', Icons.terminal_rounded),
+  ('Camera', Icons.videocam_rounded),
+  ('YOLO', Icons.visibility_rounded),
+  ('Map', Icons.map_rounded),
+  ('Activity', Icons.insights_rounded),
+  ('Status', Icons.monitor_heart_rounded),
+];
+
+const services = <String, String>{
+  'rosbridge': 'ROSBridge WebSocket',
+  'simulation': 'Gazebo + TurtleBot4 + YOLO',
+};
+
+class ActivityEntry {
+  final DateTime at;
+  final String label;
+  const ActivityEntry(this.at, this.label);
+}
+
+class SurveillanceDashboard extends StatefulWidget {
+  const SurveillanceDashboard({super.key, this.connect = WebSocketChannel.connect});
+
+  final WebSocketChannel Function(Uri) connect;
+
+  @override
+  State<SurveillanceDashboard> createState() => _SurveillanceDashboardState();
+}
+
+class _SurveillanceDashboardState extends State<SurveillanceDashboard>
+    with WidgetsBindingObserver {
+  final _messengerKey = GlobalKey<ScaffoldMessengerState>();
+  int _page = 0;
+  String _connection = 'Disconnected';
+  String _selectedLog = 'simulation';
+  bool _startingAll = false;
+  int _launchGeneration = 0;
+  bool _stoppingAll = false;
+  bool _autoStart = true;
+  bool _connecting = false;
+  WebSocketChannel? _channel;
+  StreamSubscription<dynamic>? _wsSubscription;
+  Timer? _ticker;
+  Timer? _mapRetry;
+  String? _mapRequestId;
+  int _mapRequestCount = 0;
+  String? _resetRequestId;
+  int _resetRequestCount = 0;
+  Timer? _resetTimeout;
+  bool _awaitingManualGoal = false;
+  DateTime? _lastConnectionTry;
+  DateTime? _lastActivitySubscribe;
+  DateTime? _lastSpeedQuery;
+  Timer? _speedReplyTimeout;
+  int _speedRequestCount = 0;
+  String? _speedRequestId;
+  double? _pendingSpeed;
+  double? _activeSpeedLimit;
+  double? _driveSpeedLimit;
+  double? _measuredSpeed;
+  String? _navigationState;
+  String? _cycleState;
+  final _speedInput = TextEditingController();
+  String? _speedError;
+
+  final _lastSeen = <String, DateTime>{};
+  final _activity = <ActivityEntry>[];
+  Uint8List? _camera;
+  Uint8List? _annotated;
+  Map<String, dynamic>? _map;
+  Map<String, dynamic>? _amcl;
+  Map<String, dynamic>? _planned;
+  Map<String, dynamic>? _smoothed;
+  Offset? _personOnMap;
+  Offset? _navigationGoal;
+  bool _pickingGoal = false;
+
+  final _processes = <String, Process>{};
+  final _states = <String, String>{for (final key in services.keys) key: 'Stopped'};
+  final _logs = <String, List<String>>{for (final key in services.keys) key: []};
+  final _logSubscriptions = <StreamSubscription<String>>[];
+
+  late String _repoPath;
+  String get _home => Platform.environment['HOME'] ?? '/home/hamza';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final configuredWorkspace = Platform.environment['SURVEILLANCE_ROS_WORKSPACE'];
+    _repoPath = configuredWorkspace != null && configuredWorkspace.isNotEmpty
+        ? configuredWorkspace
+        : '$_home/Surv_System_IOT';
+    _ticker = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (!mounted) return;
+      if (_connection != 'Connected') {
+        final last = _lastConnectionTry;
+        if (last == null || DateTime.now().difference(last).inSeconds >= 4) {
+          unawaited(_connect());
+        }
+      } else {
+        _requestActivitySubscription();
+        _pollSpeedLimit();
+      }
+      setState(() {});
+    });
+    _mapRetry = Timer.periodic(const Duration(seconds: 6), (_) => _requestMap());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_connect());
+      if (_autoStart) unawaited(_startAll());
+    });
+  }
+
+  @override
+  Future<AppExitResponse> didRequestAppExit() async {
+    await _stopAll();
+    return AppExitResponse.exit;
+  }
+
+  void _log(String key, String message) {
+    if (!mounted) return;
+    final lines = _logs[key]!;
+    lines.add('${_clock(DateTime.now())}  $message');
+    if (lines.length > 350) lines.removeRange(0, lines.length - 350);
+    // The 2-second UI ticker keeps logs updated without rebuilding on every Gazebo line.
+  }
+
+  String _clock(DateTime time) =>
+      '${time.hour.toString().padLeft(2, '0')}:'
+      '${time.minute.toString().padLeft(2, '0')}:'
+      '${time.second.toString().padLeft(2, '0')}';
+
+  // env.sh supplies the ROS and Gazebo paths for the services.
+  // Flutter's bundled libraries must not override the simulator's libraries.
+  Map<String, String> _cleanRosEnvironment() {
+    final env = Map<String, String>.from(Platform.environment);
+    for (final key in const [
+      'LD_LIBRARY_PATH', 'LD_PRELOAD', 'PYTHONPATH', 'PYTHONHOME',
+      'VIRTUAL_ENV', 'VIRTUAL_ENV_PROMPT', 'QT_PLUGIN_PATH',
+      'QT_QPA_PLATFORM_PLUGIN_PATH', 'AMENT_PREFIX_PATH',
+      'COLCON_PREFIX_PATH', 'CMAKE_PREFIX_PATH', 'GZ_RENDERING_ENGINE',
+    ]) {
+      env.remove(key);
+    }
+    env['PYTHONUNBUFFERED'] = '1';
+    return env;
+  }
+
+  Future<bool> _waitForRosbridge() async {
+    final deadline = DateTime.now().add(const Duration(seconds: 30));
+    while (DateTime.now().isBefore(deadline)) {
+      if (await _portIsOpen()) return true;
+      if (_states['rosbridge']!.startsWith('Exited') ||
+          _states['rosbridge'] == 'Error') {
+        return false;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+    return false;
+  }
+
+  Future<Set<String>> _visibleNodes() async {
+    try {
+      final result = await Process.run(
+        '/bin/bash',
+        ['--noprofile', '--norc', '-c',
+         r'source "$1/env.sh" && ros2 node list --no-daemon', 'sentinel-ros', _repoPath],
+        environment: _cleanRosEnvironment(),
+        includeParentEnvironment: false,
+      ).timeout(const Duration(seconds: 12));
+      if (result.exitCode != 0) return {};
+      return result.stdout.toString().split('\n').map((e) => e.trim()).toSet();
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<bool> _portIsOpen() async {
+    try {
+      final socket = await Socket.connect('127.0.0.1', 9090,
+          timeout: const Duration(milliseconds: 800));
+      socket.destroy();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  String _shellCommand(String key) {
+    switch (key) {
+      case 'simulation':
+        return r'source "$1/env.sh" && exec ros2 launch surveillance_sim sim_launch.py';
+      case 'rosbridge':
+        return r'source "$1/env.sh" && exec ros2 launch rosbridge_server rosbridge_websocket_launch.xml';
+      default:
+        throw ArgumentError('Unknown process: $key');
+    }
+  }
+
+  Future<void> _startAll() async {
+    if (_startingAll || _stoppingAll) return;
+    final generation = ++_launchGeneration;
+    setState(() => _startingAll = true);
+    try {
+      if (!await File('$_repoPath/env.sh').exists()) {
+        _log('simulation', 'Repository not found: $_repoPath/env.sh');
+        _states['simulation'] = 'Error';
+        if (mounted) setState(() => _page = 1);
+        return;
+      }
+      // Clear old external markers before checking whether they still exist.
+      for (final key in services.keys) {
+        if (_states[key] == 'External' && !_processes.containsKey(key)) {
+          _states[key] = 'Stopped';
+        }
+      }
+      // Existing terminals must never be killed by the dashboard.
+      final nodes = await _visibleNodes();
+      if (!mounted || generation != _launchGeneration) return;
+      final bridgeExternal = await _portIsOpen();
+      if (!mounted || generation != _launchGeneration) return;
+      if (!_processes.containsKey('rosbridge') && bridgeExternal) {
+        _states['rosbridge'] = 'External';
+        _log('rosbridge', 'Already listening on port 9090. Reusing it.');
+      }
+      if (!_processes.containsKey('simulation') &&
+          nodes.any(const {'/robot_reset', '/mpc_path_follower', '/camera_bridge'}.contains)) {
+        _states['simulation'] = 'External';
+        _log('simulation', 'Simulation nodes already exist. Reusing your terminal session.');
+      }
+      // Start sequentially. Starting Gazebo, PyTorch and the bridges together
+      // can put heavy pressure on an older laptop. Diagnose rosbridge first.
+      if (_states['rosbridge'] != 'External' &&
+          !_processes.containsKey('rosbridge')) {
+        await _startService('rosbridge');
+      }
+      if (!await _waitForRosbridge()) {
+        _log('rosbridge', 'FAILED: port 9090 did not open. Open ROSBridge logs '
+            'in the Launcher to see the underlying Python exception.');
+        _states['rosbridge'] = 'Error';
+        if (mounted) setState(() => _selectedLog = 'rosbridge');
+        return;
+      }
+      if (!mounted || _stoppingAll || generation != _launchGeneration) return;
+      unawaited(_connect());
+
+      if (_states['simulation'] != 'External' &&
+          !_processes.containsKey('simulation')) {
+        await _startService('simulation');
+      }
+    } finally {
+      if (mounted) setState(() => _startingAll = false);
+    }
+  }
+
+  Future<void> _startService(String key) async {
+    if (_processes.containsKey(key)) return;
+    if (_states[key] == 'External') {
+      _log(key, 'Managed externally. Stop it in its terminal first.');
+      if (mounted) setState(() {});
+      return;
+    }
+    if (key == 'simulation' && !await File('$_repoPath/env.sh').exists()) {
+      _states[key] = 'Error';
+      _log(key, 'Cannot find $_repoPath/env.sh');
+      if (mounted) setState(() {});
+      return;
+    }
+    _states[key] = 'Starting';
+    if (key == 'simulation') _awaitingManualGoal = false;
+    _log(key, 'Starting ${services[key]} ...');
+    if (mounted) setState(() {});
+    try {
+      // Linux setsid creates a dedicated process group for every service.
+      // This lets Stop send SIGINT to the whole group rather than using pkill -f.
+      final process = await Process.start(
+        'setsid',
+        ['/bin/bash', '--noprofile', '--norc', '-c', _shellCommand(key), 'sentinel-ros', _repoPath],
+        workingDirectory: key == 'simulation' ? _repoPath : _home,
+        environment: _cleanRosEnvironment(),
+        includeParentEnvironment: false,
+        mode: ProcessStartMode.normal,
+      );
+      _processes[key] = process;
+      _states[key] = 'Running';
+      _log(key, 'Started (PID ${process.pid}).');
+      _logSubscriptions.add(process.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen((line) => _log(key, line)));
+      _logSubscriptions.add(process.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen((line) => _log(key, line)));
+      unawaited(process.exitCode.then((code) {
+        if (identical(_processes[key], process)) {
+          _processes.remove(key);
+          _states[key] = code == 0 ? 'Stopped' : 'Exited ($code)';
+          _log(key, 'Process exited with code $code.');
+          if (mounted) setState(() {});
+        }
+      }));
+    } catch (e) {
+      _states[key] = 'Error';
+      _log(key, 'Cannot start: $e');
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _stopService(String key) async {
+    final proc = _processes[key];
+    if (proc == null) {
+      if (_states[key] == 'External') {
+        _log(key, 'Started outside the dashboard; stop that terminal manually.');
+      }
+      if (mounted) setState(() {});
+      return;
+    }
+    _states[key] = 'Stopping';
+    _log(key, 'Sending Ctrl+C (SIGINT) to process group ${proc.pid} ...');
+    if (mounted) setState(() {});
+    try {
+      proc.kill(ProcessSignal.sigint);
+      await proc.exitCode.timeout(const Duration(seconds: 12));
+    } on TimeoutException {
+      _log(key, 'Shutdown timed out; sending SIGTERM to the owned process group.');
+    } catch (e) {
+      _log(key, 'Stop warning: $e');
+    }
+    final group = '-${proc.pid}';
+    try {
+      final terminated = await Process.run('/bin/kill', ['-TERM', '--', group]);
+      if (terminated.exitCode == 0) {
+        await Future<void>.delayed(const Duration(seconds: 2));
+        await Process.run('/bin/kill', ['-KILL', '--', group]);
+      }
+    } catch (e) {
+      _log(key, 'Process group cleanup warning: $e');
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _stopAll() async {
+    if (_stoppingAll) return;
+    _launchGeneration++;
+    if (mounted) setState(() {
+      _stoppingAll = true;
+      _resetSpeedControl();
+    });
+    try {
+      for (final key in ['simulation', 'rosbridge']) {
+        await _stopService(key);
+      }
+    } finally {
+      if (mounted) setState(() => _stoppingAll = false);
+    }
+  }
+
+  void _requestActivitySubscription({bool force = false}) {
+    if (_connection != 'Connected' || _channel == null) return;
+    final now = DateTime.now();
+    if (!force && _lastActivitySubscribe != null &&
+        now.difference(_lastActivitySubscribe!) < const Duration(seconds: 15)) {
+      return;
+    }
+    _lastActivitySubscribe = now;
+    for (final topic in topics) {
+      final retained = retainedTopics.contains(topic);
+      if (!force && (_active(topic) || (retained && _lastSeen.containsKey(topic)))) {
+        continue;
+      }
+      final id = 'sentinel-$topic';
+      if (!force) {
+        _channel!.sink.add(jsonEncode({'op': 'unsubscribe', 'id': id, 'topic': topic}));
+      }
+      _channel!.sink.add(jsonEncode({
+        'op': 'subscribe', 'id': id, 'topic': topic, 'type': topicTypes[topic],
+        'throttle_rate': topic.contains('compressed') ? 250 : 400,
+        'queue_length': 1,
+        if (retained) 'qos': {
+          'depth': 1, 'reliability': 'reliable', 'durability': 'transient_local',
+        } else if (topic.endsWith('/compressed')) 'qos': {
+          'depth': 1, 'reliability': 'best_effort', 'durability': 'volatile',
+        },
+      }));
+    }
+  }
+
+  Future<void> _closeWebSocket(WebSocketChannel channel) async {
+    try {
+      await channel.sink.close();
+    } catch (_) {
+      // An already-disconnected socket may fail to send a close frame.
+    }
+  }
+
+  Future<void> _connect() async {
+    if (_connecting || !mounted) return;
+    _connecting = true;
+    _lastConnectionTry = DateTime.now();
+    WebSocketChannel? candidate;
+    try {
+      final previous = _channel;
+      _channel = null;
+      await _wsSubscription?.cancel();
+      _wsSubscription = null;
+      if (previous != null) unawaited(_closeWebSocket(previous));
+      if (!mounted) return;
+      setState(() {
+        _connection = 'Connecting';
+        _mapRequestId = null;
+        _resetTimeout?.cancel();
+        _resetRequestId = null;
+        _measuredSpeed = null;
+        _navigationState = null;
+        _cycleState = null;
+        _resetSpeedControl();
+      });
+      final channel = widget.connect(Uri.parse('ws://127.0.0.1:9090'));
+      candidate = channel;
+      await channel.ready.timeout(const Duration(seconds: 4));
+      if (!mounted) {
+        unawaited(_closeWebSocket(channel));
+        return;
+      }
+      _channel = channel;
+      candidate = null;
+      channel.sink.add(jsonEncode({
+        'op': 'advertise',
+        'topic': '/manual_goal_pose',
+        'type': topicTypes['/manual_goal_pose'],
+      }));
+      _wsSubscription = channel.stream.listen(
+        _onMessage,
+        onError: (Object error) {
+          _log('rosbridge', 'WebSocket disconnected: $error');
+          if (mounted) setState(() {
+            _connection = 'Disconnected';
+            _pickingGoal = false;
+            _resetSpeedControl();
+          });
+        },
+        onDone: () {
+          if (mounted) setState(() {
+            _connection = 'Disconnected';
+            _pickingGoal = false;
+            _resetSpeedControl();
+          });
+        },
+      );
+      if (mounted) setState(() => _connection = 'Connected');
+      _lastActivitySubscribe = null;
+      _requestActivitySubscription(force: true);
+    } catch (error) {
+      // A failed handshake can leave the close future pending indefinitely.
+      if (candidate != null) unawaited(_closeWebSocket(candidate));
+      _log('rosbridge', 'WebSocket connection failed: $error');
+      if (mounted) setState(() => _connection = 'Disconnected');
+    } finally {
+      _connecting = false;
+    }
+  }
+
+  void _onMessage(dynamic data) {
+    if (data is! String) return;
+    try {
+      final event = jsonDecode(data);
+      if (event is! Map) return;
+      if (event['op'] == 'service_response' && _resetRequestId != null &&
+          event['id'] == _resetRequestId) {
+        final values = event['values'];
+        final success = event['result'] == true && values is Map && values['success'] == true;
+        final message = values is Map ? values['message'] : values;
+        _finishRobotReset(success, message is String && message.isNotEmpty
+            ? message : 'Could not reset the robot. Check the Simulation log.');
+        return;
+      }
+      if (event['op'] == 'service_response' && _mapRequestId != null &&
+          event['id'] == _mapRequestId) {
+        _mapRequestId = null;
+        final values = event['values'];
+        if (event['result'] == true && values is Map) _acceptMap(values['map']);
+        return;
+      }
+      if (event['op'] == 'service_response' && _speedRequestId != null &&
+          event['id'] == _speedRequestId) {
+        _handleSpeedResponse(event);
+        return;
+      }
+      if (event['op'] == 'status') {
+        _log('rosbridge', 'Server ${event['level'] ?? 'info'}: ${event['msg'] ?? event}');
+        return;
+      }
+      if (event['op'] != 'publish') return;
+      final topic = event['topic'];
+      final message = event['msg'];
+      if (topic is! String || message is! Map) return;
+      if (topic == '/map') {
+        _acceptMap(message);
+        return;
+      }
+      final msg = Map<String, dynamic>.from(message);
+      Uint8List? bytes;
+      if (topic.endsWith('/compressed') && msg['data'] is String) {
+        bytes = base64Decode(msg['data'] as String);
+      }
+      if (!mounted) return;
+      setState(() {
+        _lastSeen[topic] = DateTime.now();
+        switch (topic) {
+          case '/dashboard_camera/image/compressed':
+            _camera = bytes;
+            break;
+          case '/yolo/annotated/compressed':
+            _annotated = bytes;
+            break;
+          case '/person_activity':
+            _activity.insert(0, ActivityEntry(DateTime.now(), '${msg['data'] ?? 'Unknown'}'));
+            if (_activity.length > 300) _activity.removeLast();
+            break;
+          case '/person_map':
+            _personOnMap = _mapCoordinates(msg, msg['point']);
+            break;
+          case '/goal_pose':
+          case '/manual_goal_pose':
+            if (topic == '/goal_pose' && _awaitingManualGoal) break;
+            final pose = msg['pose'];
+            _navigationGoal = _mapCoordinates(msg, pose is Map ? pose['position'] : null);
+            break;
+          case '/amcl_pose':
+            _amcl = msg;
+            break;
+          case '/odom':
+            final velocity = msg['twist'];
+            final twist = velocity is Map ? velocity['twist'] : null;
+            final linear = twist is Map ? twist['linear'] : null;
+            final speed = linear is Map ? linear['x'] : null;
+            _measuredSpeed = speed is num && speed.isFinite ? speed.abs().toDouble() : null;
+            break;
+          case '$robotController/state':
+            final state = msg['data'];
+            _navigationState = state is String ? state : null;
+            break;
+          case '/surveillance_cycle/state':
+            final phase = msg['data'];
+            _cycleState = phase is String ? phase : null;
+            break;
+          case '/planned_path':
+            _planned = msg;
+            break;
+          case '/smoothed_path':
+            _smoothed = msg;
+            break;
+        }
+      });
+    } catch (_) {
+      // A badly encoded message should not crash the whole monitoring app.
+    }
+  }
+
+  void _requestMap() {
+    if (!mounted || _map != null || _connection != 'Connected' || _stoppingAll) return;
+    final channel = _channel;
+    if (channel == null) return;
+    final id = 'map-snapshot-${++_mapRequestCount}';
+    _mapRequestId = id;
+    channel.sink.add(jsonEncode({
+      'op': 'call_service',
+      'id': id,
+      'service': '/map_server/map',
+      'args': <String, dynamic>{},
+      'timeout': 4.0,
+    }));
+  }
+
+  void _acceptMap(Object? message) {
+    if (!mounted || message is! Map) return;
+    final info = message['info'];
+    final cells = message['data'];
+    if (info is! Map || cells is! List) return;
+    final width = info['width'];
+    final height = info['height'];
+    final resolution = info['resolution'];
+    if (width is! int || height is! int || width <= 0 || height <= 0 ||
+        resolution is! num || !resolution.isFinite || resolution <= 0 ||
+        cells.length != width * height) return;
+    setState(() {
+      _map = Map<String, dynamic>.from(message);
+      _lastSeen['/map'] = DateTime.now();
+      _mapRequestId = null;
+    });
+  }
+
+  bool _active(String topic) {
+    final last = _lastSeen[topic];
+    return last != null && DateTime.now().difference(last).inSeconds < 5;
+  }
+
+  Future<void> _editRepoPath(BuildContext dialogContext) async {
+    final ctrl = TextEditingController(text: _repoPath);
+    final next = await showDialog<String>(
+      context: dialogContext,
+      builder: (context) => AlertDialog(
+        title: const Text('ROS workspace path'),
+        content: TextField(
+          controller: ctrl,
+          decoration: const InputDecoration(labelText: 'Folder containing env.sh'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, ctrl.text.trim()), child: const Text('Save')),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (next == null || next.isEmpty || !mounted) return;
+    setState(() => _repoPath = next);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _ticker?.cancel();
+    _mapRetry?.cancel();
+    _resetTimeout?.cancel();
+    _speedReplyTimeout?.cancel();
+    _speedInput.dispose();
+    _wsSubscription?.cancel();
+    _channel?.sink.close();
+    for (final sub in _logSubscriptions) {
+      sub.cancel();
+    }
+    // Best effort if the app is force-closed: use Stop All for a clean exit.
+    for (final proc in _processes.values) {
+      Process.run('/bin/kill', ['-INT', '--', '-${proc.pid}']);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Sentinel • Surveillance Control',
+      scaffoldMessengerKey: _messengerKey,
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        useMaterial3: true,
+        brightness: Brightness.light,
+        scaffoldBackgroundColor: bg,
+        colorScheme: const ColorScheme.light(primary: mint, secondary: sky, surface: panel, onSurface: ink),
+        cardTheme: CardThemeData(color: panel, elevation: 0),
+        textTheme: const TextTheme(
+          headlineMedium: TextStyle(color: ink, fontSize: 28, fontWeight: FontWeight.w800),
+          titleLarge: TextStyle(color: ink, fontSize: 18, fontWeight: FontWeight.w700),
+          bodyMedium: TextStyle(color: ink),
+        ),
+      ),
+      home: Scaffold(
+        body: LayoutBuilder(builder: (context, size) {
+          final wide = size.maxWidth >= 950;
+          return Row(children: [
+            if (wide) _sidebar(),
+            Expanded(child: Column(children: [
+              _header(),
+              if (!wide)
+                SizedBox(height: 62, child: ListView.builder(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: pages.length,
+                  itemBuilder: (context, index) => Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 5),
+                    child: ChoiceChip(
+                      label: Text(pages[index].$1),
+                      selected: _page == index,
+                      onSelected: (_) => setState(() => _page = index),
+                    ),
+                  ),
+                )),
+              Expanded(child: Padding(
+                padding: const EdgeInsets.all(22),
+                child: _content(),
+              )),
+            ])),
+          ]);
+        }),
+      ),
+    );
+  }
+
+  Widget _sidebar() => Container(
+    width: 244,
+    padding: const EdgeInsets.fromLTRB(16, 27, 16, 16),
+    decoration: const BoxDecoration(
+      color: panel,
+      border: Border(right: BorderSide(color: edge)),
+    ),
+    child: ListView(children: [
+      Row(children: [
+        Container(
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(color: mint.withValues(alpha: .13), borderRadius: BorderRadius.circular(12)),
+          child: const Icon(Icons.radar_rounded, color: mint, size: 28),
+        ),
+        const SizedBox(width: 10),
+        const Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('SENTINEL', style: TextStyle(color: ink, fontSize: 19, fontWeight: FontWeight.w900, letterSpacing: 2)),
+          Text('OPERATIONS', style: TextStyle(color: muted, fontSize: 10, letterSpacing: 2)),
+        ])),
+      ]),
+      const SizedBox(height: 43),
+      const Padding(
+        padding: EdgeInsets.only(left: 13, bottom: 12),
+        child: Text('CONTROL ROOM', style: TextStyle(color: muted, fontSize: 11, letterSpacing: 2)),
+      ),
+      for (var i = 0; i < pages.length; i++)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 5),
+          child: Material(
+            color: _page == i ? mint.withValues(alpha: .12) : Colors.transparent,
+            borderRadius: BorderRadius.circular(11),
+            child: ListTile(
+              dense: true,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+              leading: Icon(pages[i].$2, color: _page == i ? mint : muted, size: 21),
+              title: Text(pages[i].$1, style: TextStyle(
+                color: _page == i ? mint : ink,
+                fontWeight: _page == i ? FontWeight.w700 : FontWeight.w500,
+              )),
+              onTap: () => setState(() => _page = i),
+            ),
+          ),
+        ),
+      const SizedBox(height: 24),
+      _box(child: const Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('ROS 2 LYRICAL', style: TextStyle(color: mint, fontWeight: FontWeight.bold, letterSpacing: 1)),
+        SizedBox(height: 5),
+        Text('Gazebo Jetty  •  TurtleBot4', style: TextStyle(color: muted, fontSize: 11)),
+        SizedBox(height: 5),
+        Text('Linux desktop', style: TextStyle(color: muted, fontSize: 11)),
+      ])),
+    ]),
+  );
+
+  Widget _header() => Container(
+    height: 88,
+    padding: const EdgeInsets.symmetric(horizontal: 25),
+    decoration: const BoxDecoration(border: Border(bottom: BorderSide(color: edge))),
+    child: Row(children: [
+      Expanded(child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(pages[_page].$1, style: const TextStyle(color: ink, fontSize: 24, fontWeight: FontWeight.w800)),
+          const Text('Surveillance workspace',
+              style: TextStyle(color: muted, fontSize: 12)),
+        ],
+      )),
+      _badge(_connection == 'Connected' ? 'ROSBRIDGE ONLINE' : 'RECONNECTING',
+          _connection == 'Connected' ? mint : yellow),
+      const SizedBox(width: 12),
+      IconButton(tooltip: 'Reconnect WebSocket', onPressed: () => unawaited(_connect()),
+          icon: const Icon(Icons.refresh_rounded)),
+    ]),
+  );
+
+  Widget _content() {
+    switch (_page) {
+      case 0:
+        return _overviewPage();
+      case 1:
+        return _launcherPage();
+      case 2:
+        return _videoPage(_camera, 'SURVEILLANCE FEED', '/dashboard_camera/image/compressed',
+            'Waiting for camera frames. Check the Simulation log.');
+      case 3:
+        return _yoloLitePage();
+      case 4:
+        return _mapPage();
+      case 5:
+        return _activityPage();
+      default:
+        return _statusPage();
+    }
+  }
+
+  Widget _box({required Widget child, EdgeInsets padding = const EdgeInsets.all(17)}) =>
+      Container(
+        padding: padding,
+        decoration: BoxDecoration(
+          color: panel,
+          border: Border.all(color: edge),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: child,
+      );
+
+  Widget _badge(String text, Color color) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+    decoration: BoxDecoration(color: color.withValues(alpha: .11), borderRadius: BorderRadius.circular(9)),
+    child: Row(mainAxisSize: MainAxisSize.min, children: [
+      Icon(Icons.circle, size: 8, color: color),
+      const SizedBox(width: 7),
+      Flexible(child: Text(text, style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: .6))),
+    ]),
+  );
+
+  Widget _sectionTitle(String title, String caption) => Padding(
+    padding: const EdgeInsets.only(bottom: 16),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(title, style: const TextStyle(color: ink, fontSize: 20, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 3),
+      Text(caption, style: const TextStyle(color: muted, fontSize: 12)),
+    ]),
+  );
+
+  Widget _metric(String title, String value, IconData icon, Color color, String hint) =>
+      _box(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Icon(icon, color: color, size: 21),
+          const Spacer(),
+          Icon(Icons.north_east, color: color.withValues(alpha: .55), size: 17),
+        ]),
+        const SizedBox(height: 17),
+        Text(value, style: const TextStyle(color: ink, fontSize: 27, fontWeight: FontWeight.w900)),
+        const SizedBox(height: 5),
+        Text(title, style: const TextStyle(color: ink, fontWeight: FontWeight.w600)),
+        const SizedBox(height: 4),
+        Text(hint, style: const TextStyle(color: muted, fontSize: 11)),
+      ]));
+
+  Widget _overviewPage() {
+    final counts = <String, int>{};
+    for (final item in _activity) {
+      counts[item.label] = (counts[item.label] ?? 0) + 1;
+    }
+    final active = topics.where(_active).length;
+    return SingleChildScrollView(child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _sectionTitle('Mission overview', 'Live summary of your Gazebo surveillance environment'),
+        LayoutBuilder(builder: (context, constraints) {
+          final narrow = constraints.maxWidth < 710;
+          final cards = [
+            _metric('Recent streams', '$active / ${topics.length}', Icons.wifi_tethering_rounded, mint, 'Messages received in the last 5 seconds'),
+            _metric('Activity events', '${_activity.length}', Icons.directions_walk_rounded, sky, 'This dashboard session'),
+            _metric('Staying alerts', '${counts['Staying'] ?? 0}', Icons.warning_amber_rounded, yellow, 'Classified as Staying'),
+          ];
+          if (narrow) {
+            return Column(children: [for (final card in cards) Padding(
+              padding: const EdgeInsets.only(bottom: 12), child: SizedBox(width: double.infinity, child: card))]);
+          }
+          return Row(children: [for (var i = 0; i < cards.length; i++) ...[
+            Expanded(child: cards[i]), if (i < cards.length - 1) const SizedBox(width: 14),
+          ]]);
+        }),
+        const SizedBox(height: 22),
+        _sectionTitle('Live surveillance', 'Camera and person detection'),
+        SizedBox(height: 280, width: double.infinity, child: _box(
+          padding: const EdgeInsets.all(8),
+          child: ClipRRect(borderRadius: BorderRadius.circular(14),
+            child: _annotated != null || _camera != null
+                ? Image.memory(_annotated ?? _camera!, gaplessPlayback: true, fit: BoxFit.contain)
+                : const Center(child: Text('Waiting for camera frames'))),
+        )),
+        const SizedBox(height: 22),
+        _box(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            const Icon(Icons.play_circle_outline_rounded, color: mint),
+            const SizedBox(width: 10),
+            const Expanded(child: Text('Automatic ROS startup', style: TextStyle(color: ink, fontWeight: FontWeight.w800, fontSize: 17))),
+            _badge(_states.values.every((v) => v == 'Running' || v == 'External') ? 'SERVICES READY' : 'CHECK LAUNCHER',
+                _states.values.every((v) => v == 'Running' || v == 'External') ? mint : yellow),
+          ]),
+          const SizedBox(height: 13),
+          const Text('The app starts rosbridge and the simulation. The simulation provides the camera feed.',
+              style: TextStyle(color: muted)),
+          const SizedBox(height: 15),
+          Wrap(spacing: 10, runSpacing: 10, children: [
+            FilledButton.icon(onPressed: _startingAll ? null : () => unawaited(_startAll()),
+                icon: const Icon(Icons.play_arrow_rounded), label: const Text('Start missing services')),
+            OutlinedButton.icon(onPressed: () => setState(() => _page = 1),
+                icon: const Icon(Icons.terminal_rounded), label: const Text('Open launcher')),
+          ]),
+        ])),
+        const SizedBox(height: 22),
+        _sectionTitle('Latest activity', 'YOLO classifications received from /person_activity'),
+        _activity.isEmpty
+            ? _box(child: const Text('Waiting for the first person activity message...'))
+            : _box(child: Column(children: [
+                for (final item in _activity.take(8)) _activityRow(item),
+              ])),
+      ],
+    ));
+  }
+
+  Widget _launcherPage() => SingleChildScrollView(
+        padding: EdgeInsets.zero,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    _sectionTitle('Process launcher', 'Manage only the processes this dashboard starts. External terminal sessions are protected.'),
+    _box(child: Column(children: [
+      Row(children: [
+        const Expanded(child: Text('ROS workspace', style: TextStyle(color: ink, fontWeight: FontWeight.w700))),
+        Flexible(child: Text(_repoPath, overflow: TextOverflow.ellipsis, style: const TextStyle(color: muted, fontSize: 12))),
+        Builder(builder: (context) => IconButton(onPressed: () => unawaited(_editRepoPath(context)),
+            tooltip: 'Change ROS repository path', icon: const Icon(Icons.edit_outlined, size: 20))),
+      ]),
+      const Divider(color: edge),
+      Row(children: [
+        const Expanded(child: Text('Auto-start when dashboard opens', style: TextStyle(color: ink))),
+        Switch(value: _autoStart, onChanged: (value) => setState(() => _autoStart = value)),
+      ]),
+      const Text('The switch applies to this session; auto-start is enabled by default on each new launch.',
+          style: TextStyle(color: muted, fontSize: 11)),
+    ])),
+    const SizedBox(height: 14),
+    Wrap(spacing: 10, runSpacing: 10, children: [
+      FilledButton.icon(
+        onPressed: _startingAll || _stoppingAll ? null : () => unawaited(_startAll()),
+        icon: const Icon(Icons.play_arrow_rounded),
+        label: Text(_startingAll ? 'Starting...' : 'Start all / detect existing'),
+      ),
+      OutlinedButton.icon(
+        onPressed: _startingAll || _stoppingAll ? null : () => unawaited(_stopAll()),
+        icon: const Icon(Icons.stop_circle_outlined), label: const Text('Stop my processes'),
+      ),
+    ]),
+    const SizedBox(height: 15),
+    for (final key in services.keys) Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: _box(padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10), child: Row(children: [
+        Icon(key == 'simulation' ? Icons.smart_toy_rounded
+            : key == 'rosbridge' ? Icons.hub_rounded : Icons.photo_camera_rounded,
+            color: _states[key] == 'Running' || _states[key] == 'External' ? mint : muted),
+        const SizedBox(width: 12),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(services[key]!, style: const TextStyle(color: ink, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 4),
+          Text(_states[key] == 'External' ? 'Started in an external terminal' : 'Process: $key',
+              style: const TextStyle(color: muted, fontSize: 11)),
+        ])),
+        _badge(_states[key]!, _states[key] == 'Running' || _states[key] == 'External'
+            ? mint : _states[key] == 'Error' ? red : yellow),
+        const SizedBox(width: 10),
+        IconButton(tooltip: 'Start', onPressed: _states[key] == 'External' ||
+              _processes.containsKey(key) ? null : () => unawaited(_startService(key)),
+            icon: const Icon(Icons.play_arrow_rounded, color: mint)),
+        IconButton(tooltip: 'Stop owned process', onPressed: _processes.containsKey(key)
+            ? () => unawaited(_stopService(key)) : null,
+            icon: const Icon(Icons.stop_rounded, color: red)),
+        IconButton(tooltip: 'View logs', onPressed: () => setState(() => _selectedLog = key),
+            icon: const Icon(Icons.list_alt_rounded)),
+      ])),
+    ),
+    const SizedBox(height: 3),
+    Row(children: [
+      const Text('CONSOLE OUTPUT', style: TextStyle(color: muted, letterSpacing: 1.4, fontWeight: FontWeight.w700, fontSize: 11)),
+      const SizedBox(width: 12),
+      Expanded(child: DropdownButton<String>(
+        value: _selectedLog,
+        isExpanded: true,
+        underline: const SizedBox.shrink(),
+        items: [for (final key in services.keys)
+          DropdownMenuItem(value: key, child: Text(services[key]!, overflow: TextOverflow.ellipsis))],
+        onChanged: (value) { if (value != null) setState(() => _selectedLog = value); },
+      )),
+    ]),
+    const SizedBox(height: 5),
+    SizedBox(height: 240, child: _box(padding: const EdgeInsets.all(12), child: ListView.builder(
+      reverse: true,
+      itemCount: _logs[_selectedLog]!.length,
+      itemBuilder: (context, i) {
+        final line = _logs[_selectedLog]![_logs[_selectedLog]!.length - i - 1];
+        final color = line.contains('ERROR') || line.contains('Traceback') ? red
+            : line.contains('WARN') ? yellow : ink;
+        return Padding(padding: const EdgeInsets.only(bottom: 5),
+          child: SelectableText(line, style: TextStyle(
+            fontFamily: 'monospace', fontSize: 11.5, color: color, height: 1.45)));
+      },
+    ))),
+  ]));
+
+  Widget _videoPage(Uint8List? bytes, String title, String topic, String placeholder) =>
+      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        _sectionTitle(title, topic),
+        Row(children: [
+          _badge(_active(topic) ? 'LIVE FEED' : 'AWAITING SIGNAL', _active(topic) ? mint : yellow),
+          const SizedBox(width: 12),
+          const Text('Image stream via ROSBridge • JPEG', style: TextStyle(color: muted, fontSize: 12)),
+        ]),
+        const SizedBox(height: 16),
+        Expanded(child: _box(child: SizedBox.expand(child: bytes == null
+            ? Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const Icon(Icons.videocam_off_outlined, color: muted, size: 52),
+                const SizedBox(height: 15),
+                SizedBox(width: 450, child: Text(placeholder,
+                    textAlign: TextAlign.center, style: const TextStyle(color: muted))),
+              ]))
+            : ClipRRect(borderRadius: BorderRadius.circular(10), child: InteractiveViewer(
+                minScale: .6, maxScale: 5,
+                child: Image.memory(bytes, gaplessPlayback: true,
+                    fit: BoxFit.contain, width: double.infinity, height: double.infinity),
+              ))))),
+      ]);
+
+  Widget _yoloLitePage() {
+    const cameraTopic = '/dashboard_camera/image/compressed';
+    final cameraLive = _active(cameraTopic) && _camera != null;
+    final annotatedLive = _active('/yolo/annotated/compressed') && _annotated != null;
+    final displayedFrame = annotatedLive ? _annotated : _camera ?? _annotated;
+    final activityLive = _active('/person_activity') && _activity.isNotEmpty;
+    final label = activityLive ? _activity.first.label.trim() : 'Waiting';
+    final detectionStatus = annotatedLive ? 'NO RECENT DETECTION' : 'WAITING FOR YOLO';
+    final activityKey = label.toLowerCase();
+    final isStaying = activityKey == 'staying';
+    final isRunning = activityKey == 'running';
+    final activityColor = isStaying ? yellow : (isRunning ? red : sky);
+    final activityIcon = isStaying ? Icons.person_pin_circle_outlined
+        : (isRunning ? Icons.directions_run : Icons.directions_walk);
+    final lastGoal = _lastSeen['/goal_pose'];
+    final goalRecentlyPublished = lastGoal != null &&
+        DateTime.now().difference(lastGoal).inSeconds < 40;
+    final walks = _activity.where((e) => e.label.trim().toLowerCase() == 'walking').length;
+    final stays = _activity.where((e) => e.label.trim().toLowerCase() == 'staying').length;
+    final runs = _activity.where((e) => e.label.trim().toLowerCase() == 'running').length;
+
+    final feed = _box(
+      padding: const EdgeInsets.all(9),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: ColoredBox(
+          color: const Color(0xFF060C13),
+          child: Stack(fit: StackFit.expand, children: [
+            if (displayedFrame == null)
+              const Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.videocam_off_outlined, color: muted, size: 46),
+                SizedBox(height: 12),
+                Text('Waiting for the surveillance camera...',
+                    style: TextStyle(color: muted)),
+              ]))
+            else
+              Image.memory(displayedFrame, gaplessPlayback: true, fit: BoxFit.contain),
+            Positioned(top: 13, left: 13,
+                child: _badge(cameraLive ? 'LIVE CAMERA' : 'CAMERA NOT LIVE',
+                    cameraLive ? mint : yellow)),
+            Positioned(bottom: 13, left: 13, right: 13,
+              child: Align(alignment: Alignment.bottomLeft,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xEEFFFFFF),
+                    border: Border.all(color: edge),
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(activityLive ? activityIcon : Icons.hourglass_empty,
+                        size: 19, color: activityLive ? activityColor : muted),
+                    const SizedBox(width: 9),
+                    Text(activityLive ? label.toUpperCase() : detectionStatus,
+                        style: TextStyle(color: activityLive ? activityColor : muted,
+                            fontWeight: FontWeight.bold, letterSpacing: 0.7)),
+                  ]),
+                ),
+              ),
+            ),
+          ]),
+        ),
+      ),
+    );
+
+    final details = _box(child: ListView(children: [
+      const Text('CURRENT ACTIVITY', style: TextStyle(
+          color: muted, fontSize: 11, letterSpacing: 1.3,
+          fontWeight: FontWeight.bold)),
+      const SizedBox(height: 10),
+      Row(children: [
+        Icon(activityIcon, color: activityLive ? activityColor : muted, size: 26),
+        const SizedBox(width: 11),
+        Expanded(child: Text(activityLive ? label : 'No recent activity',
+            style: const TextStyle(color: ink, fontSize: 22, fontWeight: FontWeight.w800))),
+      ]),
+      const SizedBox(height: 12),
+      if (goalRecentlyPublished)
+        _badge('NAVIGATION GOAL PUBLISHED', red)
+      else if (activityLive && isStaying)
+        _badge('STAYING DETECTED', yellow)
+      else
+        _badge(activityLive ? 'ACTIVITY MONITORING' : detectionStatus,
+            activityLive ? mint : yellow),
+      const SizedBox(height: 9),
+      Text(
+        goalRecentlyPublished
+            ? 'A /goal_pose message was received recently. This is the system trigger.'
+            : isStaying && activityLive
+                ? 'Staying is an activity label. The YOLO node sends a goal only after its stay timer is satisfied.'
+                : 'Activity labels come from the existing YOLO node in ROS 2.',
+        style: const TextStyle(color: muted, fontSize: 12, height: 1.5),
+      ),
+      const SizedBox(height: 15),
+      const Divider(color: edge),
+      const SizedBox(height: 13),
+      const Text('SESSION COUNTS', style: TextStyle(
+          color: muted, fontSize: 11, letterSpacing: 1.3,
+          fontWeight: FontWeight.bold)),
+      const SizedBox(height: 12),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        _badge('WALKING  $walks', sky),
+        _badge('STAYING  $stays', yellow),
+        _badge('RUNNING  $runs', red),
+      ]),
+      const SizedBox(height: 15),
+      const Divider(color: edge),
+      const SizedBox(height: 10),
+      const Text('DETECTION FEED', style: TextStyle(
+          color: mint, fontSize: 11, fontWeight: FontWeight.bold,
+          letterSpacing: 1.2)),
+      const SizedBox(height: 7),
+      const Text(
+        'Annotated images come from the ROS YOLO node. The raw camera is shown while annotations are loading.',
+        style: TextStyle(color: muted, fontSize: 12, height: 1.5),
+      ),
+    ]));
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      _sectionTitle('YOLO activity monitor',
+          'Live detections and activity from the surveillance camera'),
+      Wrap(spacing: 9, runSpacing: 8, children: [
+        _badge(cameraLive ? 'CAMERA LIVE' : 'NO CAMERA SIGNAL',
+            cameraLive ? mint : yellow),
+        _badge(activityLive ? 'ACTIVITY LIVE' : detectionStatus,
+            activityLive ? mint : yellow),
+        if (annotatedLive || cameraLive)
+          _badge(annotatedLive ? 'YOLO ANNOTATIONS' : 'RAW CAMERA', sky),
+      ]),
+      const SizedBox(height: 15),
+      Expanded(child: LayoutBuilder(builder: (context, size) {
+        if (size.maxWidth < 850) {
+          return Column(children: [
+            SizedBox(height: size.maxHeight * 0.58, width: double.infinity, child: feed),
+            const SizedBox(height: 12),
+            Expanded(child: SizedBox(width: double.infinity, child: details)),
+          ]);
+        }
+        return Row(children: [
+          Expanded(flex: 7, child: feed),
+          const SizedBox(width: 15),
+          SizedBox(width: 295, child: details),
+        ]);
+      })),
+    ]);
+  }
+
+  Widget _activityRow(ActivityEntry item) {
+    final staying = item.label == 'Staying';
+    final running = item.label == 'Running';
+    final color = staying ? yellow : running ? red : sky;
+    return Padding(padding: const EdgeInsets.symmetric(vertical: 7), child: Row(children: [
+      Icon(staying ? Icons.report_problem_outlined : running ? Icons.directions_run : Icons.directions_walk,
+          size: 19, color: color),
+      const SizedBox(width: 14),
+      Expanded(child: Text(item.label, style: const TextStyle(color: ink, fontWeight: FontWeight.w600))),
+      Text(_clock(item.at), style: const TextStyle(color: muted, fontSize: 12)),
+      const SizedBox(width: 14),
+      _badge(staying ? 'STAYING' : running ? 'RUNNING' : 'WALKING', color),
+    ]));
+  }
+
+  Widget _activityPage() => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    _sectionTitle('Activity intelligence', 'Real-time human activity classification from YOLO'),
+    _box(child: Row(children: [
+      const Icon(Icons.history_toggle_off_rounded, color: mint),
+      const SizedBox(width: 12),
+      Expanded(child: Text('${_activity.length} events in this session',
+          style: const TextStyle(color: ink, fontWeight: FontWeight.w700))),
+      TextButton.icon(onPressed: () => setState(_activity.clear),
+          icon: const Icon(Icons.delete_sweep_outlined), label: const Text('Clear display')),
+    ])),
+    const SizedBox(height: 15),
+    Expanded(child: _box(child: _activity.isEmpty
+        ? const Center(child: Text('Waiting for /person_activity...', style: TextStyle(color: muted)))
+        : ListView.separated(
+            itemCount: _activity.length,
+            separatorBuilder: (_, _) => const Divider(color: edge, height: 1),
+            itemBuilder: (_, index) => _activityRow(_activity[index]),
+          ))),
+  ]);
+
+  Widget _statusPage() => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    _sectionTitle('ROS system health', 'Live streams, retained data, and event-driven navigation'),
+    Expanded(child: _box(child: ListView.separated(
+      itemCount: topics.length,
+      separatorBuilder: (_, _) => const Divider(color: edge, height: 1),
+      itemBuilder: (context, index) {
+        final topic = topics[index];
+        final seen = _lastSeen[topic];
+        final status = topicStatus(topic, seen, DateTime.now(), _connection == 'Connected');
+        final color = switch (status) {
+          'LIVE' || 'AVAILABLE' || 'LOCALIZED' => mint,
+          'DELAYED' || 'DISCONNECTED' => yellow,
+          _ => muted,
+        };
+        return ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          leading: Icon(Icons.sensors_rounded, size: 22, color: color),
+          title: Text(topic, style: const TextStyle(color: ink, fontFamily: 'monospace', fontSize: 13)),
+          subtitle: Text('${topicDescriptions[topic]}${seen == null ? '' : ' · Last received ${DateTime.now().difference(seen).inSeconds}s ago'}',
+              style: const TextStyle(color: muted, fontSize: 12)),
+          trailing: _badge(status, color),
+        );
+      },
+    ))),
+  ]);
+
+  void _sendMapGoal(Offset? goal) {
+    final channel = _channel;
+    if (channel == null || _connection != 'Connected' || _amcl == null ||
+        _resetRequestId != null) return;
+    final messenger = _messengerKey.currentState;
+    messenger?.hideCurrentSnackBar();
+    if (goal == null) {
+      messenger?.showSnackBar(const SnackBar(content: Text('Choose a free cell in the map.')));
+      return;
+    }
+    channel.sink.add(jsonEncode({
+      'op': 'publish',
+      'topic': '/manual_goal_pose',
+      'msg': {
+        'header': {'frame_id': 'map'},
+        'pose': {
+          'position': {'x': goal.dx, 'y': goal.dy},
+          'orientation': {'w': 1.0},
+        },
+      },
+    }));
+    setState(() {
+      _pickingGoal = false;
+      _awaitingManualGoal = false;
+      _navigationGoal = goal;
+    });
+    messenger?.showSnackBar(const SnackBar(content: Text('Goal sent to the planner.')));
+  }
+
+  void _resetRobot() {
+    final channel = _channel;
+    if (channel == null || _connection != 'Connected' || _resetRequestId != null || _stoppingAll) return;
+    final id = 'reset-robot-${++_resetRequestCount}';
+    setState(() {
+      _resetRequestId = id;
+      _pickingGoal = false;
+    });
+    _resetTimeout = Timer(const Duration(seconds: 68), () {
+      if (_resetRequestId == id) {
+        _finishRobotReset(false, 'Robot reset timed out. Check the Simulation log.');
+      }
+    });
+    channel.sink.add(jsonEncode({
+      'op': 'call_service', 'id': id, 'service': '/reset_robot',
+      'args': <String, dynamic>{}, 'timeout': 65.0,
+    }));
+  }
+
+  void _finishRobotReset(bool success, String message) {
+    if (!mounted) return;
+    _resetTimeout?.cancel();
+    setState(() {
+      _resetRequestId = null;
+      if (success) {
+        _planned = null;
+        _smoothed = null;
+        _navigationGoal = null;
+        _awaitingManualGoal = true;
+        _lastSeen.remove('/planned_path');
+        _lastSeen.remove('/smoothed_path');
+      }
+    });
+    _messengerKey.currentState
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Offset? _mapCoordinates(Map<String, dynamic> msg, Object? point) {
+    final header = msg['header'];
+    if (header is! Map || header['frame_id'] != 'map' || point is! Map) return null;
+    final x = point['x'];
+    final y = point['y'];
+    if (x is! num || y is! num || !x.isFinite || !y.isFinite) return null;
+    return Offset(x.toDouble(), y.toDouble());
+  }
+
+  String _meters(Offset point) =>
+      '(${point.dx.toStringAsFixed(2)}, ${point.dy.toStringAsFixed(2)}) m';
+
+  void _resetSpeedControl() {
+    _speedReplyTimeout?.cancel();
+    _speedRequestId = null;
+    _pendingSpeed = null;
+    _activeSpeedLimit = null;
+    _driveSpeedLimit = null;
+    _speedInput.clear();
+    _lastSpeedQuery = null;
+    _speedError = null;
+  }
+
+  void _pollSpeedLimit() {
+    if (pages[_page].$1 != 'Map' || _speedRequestId != null) return;
+    final last = _lastSpeedQuery;
+    if (last == null || DateTime.now().difference(last) >= const Duration(seconds: 6)) {
+      _requestSpeedLimit();
+    }
+  }
+
+  void _requestSpeedLimit({double? limit}) {
+    final channel = _channel;
+    if (channel == null || _connection != 'Connected' || _stoppingAll || _pendingSpeed != null) {
+      return;
+    }
+
+    final id = 'robot-speed-${++_speedRequestCount}';
+    _speedReplyTimeout?.cancel();
+    setState(() {
+      _speedRequestId = id;
+      _pendingSpeed = limit;
+      _lastSpeedQuery = DateTime.now();
+      if (limit != null) _speedError = null;
+    });
+    _speedReplyTimeout = Timer(const Duration(seconds: 5), () {
+      if (!mounted || _speedRequestId != id) return;
+      setState(() {
+        _speedRequestId = null;
+        _pendingSpeed = null;
+        _activeSpeedLimit = null;
+        if (limit != null) _speedError = 'Speed update timed out. Checking the controller.';
+      });
+    });
+    channel.sink.add(jsonEncode({
+      'op': 'call_service',
+      'id': id,
+      'timeout': 3.0,
+      'service': '$robotController/${limit == null ? 'get_parameters' : 'set_parameters_atomically'}',
+      'args': limit == null
+          ? {'names': ['speed_limit', 'drive_linear_max']}
+          : {'parameters': [
+              {'name': 'speed_limit', 'value': {'type': 3, 'double_value': limit}},
+            ]},
+    }));
+  }
+
+  void _handleSpeedResponse(Map<dynamic, dynamic> reply) {
+    if (!mounted) return;
+    _speedReplyTimeout?.cancel();
+    final requested = _pendingSpeed;
+    final values = reply['values'];
+    final response = reply['result'] == true && values is Map ? values : null;
+    setState(() {
+      _speedRequestId = null;
+      _pendingSpeed = null;
+      if (requested != null) {
+        final result = response?['result'];
+        if (result is Map && result['successful'] == true) {
+          _activeSpeedLimit = requested;
+          _speedInput.clear();
+        } else {
+          final reason = result is Map ? result['reason'] : null;
+          _speedError = reason is String && reason.isNotEmpty
+              ? reason : 'The controller did not accept the speed change.';
+        }
+        return;
+      }
+      final parameters = response?['values'];
+      if (parameters is List && parameters.isNotEmpty) {
+        final limit = _rosDouble(parameters.first);
+        if (limit != null && limit >= 0) {
+          _activeSpeedLimit = limit;
+          _driveSpeedLimit = parameters.length >= 2 ? _rosDouble(parameters[1]) : null;
+          return;
+        }
+      }
+      _activeSpeedLimit = null;
+    });
+  }
+
+  double? _rosDouble(Object? parameter) {
+    if (parameter is! Map || parameter['type'] != 3) return null;
+    final value = parameter['double_value'];
+    return value is num && value.isFinite ? value.toDouble() : null;
+  }
+
+  Widget _robotSpeedControl() {
+    final active = _activeSpeedLimit;
+    final driveLimit = _driveSpeedLimit;
+    final measured = _connection == 'Connected' && _active('/odom') ? _measuredSpeed : null;
+    final cycleStatus = switch (_cycleState) {
+      'waiting_first' => 'Waiting for the person at the first stop.',
+      'approaching_first' => 'Driving to the first person stop.',
+      'waiting_second' => 'Waiting for the person to walk to the second stop and stand still.',
+      'approaching_second' => 'Driving to the second person stop.',
+      'returning' => 'Returning to the starting position.',
+      'complete' => 'Automatic run complete. Robot is back at the start.',
+      _ => null,
+    };
+    final status = _connection == 'Connected' ? switch (_navigationState) {
+      'goal_reached' => cycleStatus == null ? 'Goal reached. Set a new goal to move again.' : null,
+      'waiting_for_goal' => 'Waiting for a navigation goal.',
+      'paused' => 'Route paused. Apply a positive speed to resume.',
+      'waiting_for_localization' => 'Waiting for localization.',
+      'controller_stopped' => 'The controller is stopped.',
+      _ => null,
+    } : null;
+    final input = _speedInput.text.trim();
+    final selected = double.tryParse(input);
+    final valid = selected != null && selected.isFinite && selected >= 0;
+    final editable = active != null && _connection == 'Connected' && !_stoppingAll &&
+        _pendingSpeed == null;
+    final error = input.isNotEmpty && !valid ? 'Enter a finite speed of 0 or more.' : _speedError;
+    return Wrap(
+      spacing: 8,
+      runSpacing: 4,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        SizedBox(
+          width: 200,
+          child: TextField(
+            controller: _speedInput,
+            enabled: editable,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(labelText: 'Robot speed limit (m/s)', isDense: true),
+            onChanged: (_) => setState(() => _speedError = null),
+          ),
+        ),
+        OutlinedButton(
+          onPressed: editable && valid && selected != active
+              ? () => _requestSpeedLimit(limit: selected)
+              : null,
+          child: Text(_pendingSpeed == null ? 'Apply speed' : 'Applying…'),
+        ),
+        Text(
+          error ?? (active == null
+              ? 'Waiting for the speed controller'
+              : 'Selected limit $active m/s'),
+          style: TextStyle(color: error == null ? muted : red, fontSize: 12),
+        ),
+        if (driveLimit != null && active != null && active > driveLimit)
+          Text('Drive limit ${driveLimit.toStringAsFixed(2)} m/s'),
+        Text(measured == null ? 'Measured speed unavailable' : 'Measured ${measured.toStringAsFixed(2)} m/s'),
+        if (_connection == 'Connected' && cycleStatus != null)
+          Text(cycleStatus, style: const TextStyle(color: ink, fontSize: 12)),
+        if (status != null) Text(status, style: const TextStyle(color: muted, fontSize: 12)),
+      ],
+    );
+  }
+
+  Widget _mapPage() {
+    final person = _connection == 'Connected' && _active('/person_map') ? _personOnMap : null;
+    final goal = _navigationGoal;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    _sectionTitle('Navigation map', 'Live camera position and robot routes'),
+    Wrap(spacing: 14, runSpacing: 4, children: [
+      const Text('Red dashed · Planned', style: TextStyle(color: red, fontSize: 12)),
+      const Text('Green solid · Smoothed',
+          style: TextStyle(color: smoothRouteColor, fontSize: 12)),
+      const Text('Blue circle · Robot', style: TextStyle(color: sky, fontSize: 12)),
+      Text(person == null ? 'Live person · No recent camera detection'
+          : 'Orange diamond · Live person ${_meters(person)}',
+          style: const TextStyle(color: personMarkColor, fontSize: 12)),
+      Text(goal == null ? 'Navigation goal · Waiting' : 'Cross · Last navigation goal ${_meters(goal)}',
+          style: const TextStyle(color: mint, fontSize: 12)),
+    ]),
+    Wrap(spacing: 12, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+      OutlinedButton(
+        onPressed: _map == null || _amcl == null || _connection != 'Connected' || _resetRequestId != null
+            ? null : () => setState(() => _pickingGoal = !_pickingGoal),
+        child: Text(_pickingGoal ? 'Cancel goal selection' : 'Set navigation goal'),
+      ),
+      OutlinedButton(
+        onPressed: _connection != 'Connected' || _map == null || _resetRequestId != null || _stoppingAll
+            ? null : _resetRobot,
+        child: Text(_resetRequestId == null ? 'Reset robot' : 'Resetting robot…'),
+      ),
+      Text(
+        _pickingGoal
+            ? 'Click a free cell to send the robot there.'
+            : _amcl == null
+                ? 'Waiting for the robot to localize.'
+                : _awaitingManualGoal
+                    ? 'Select a new goal to test the planned and smoothed paths.'
+                    : 'The person marker follows camera detections. The robot gets an approach goal when the person stands still.',
+        style: const TextStyle(color: muted, fontSize: 12),
+      ),
+    ]),
+    _robotSpeedControl(),
+    const SizedBox(height: 12),
+    Expanded(child: _box(child: _map == null
+        ? const Center(child: Padding(padding: EdgeInsets.all(20), child: Text(
+            'Waiting for the map publisher. Check Simulation in the Launcher.',
+            textAlign: TextAlign.center, style: TextStyle(color: muted))))
+        : LayoutBuilder(builder: (context, dimensions) {
+            final size = Size(dimensions.maxWidth, dimensions.maxHeight);
+            final painter = OccupancyPainter(
+              _map!, _amcl, _planned, _smoothed, person: person, goal: goal,
+            );
+            return InteractiveViewer(
+              minScale: .5, maxScale: 7,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapUp: _pickingGoal
+                    ? (tap) => _sendMapGoal(painter.goalAt(tap.localPosition, size))
+                    : null,
+                child: SizedBox.fromSize(
+                  size: size, child: CustomPaint(painter: painter),
+                ),
+              ),
+            );
+          }))),
+  ]);
+  }
+}
+
+class OccupancyPainter extends CustomPainter {
+  final Map<String, dynamic> map;
+  final Map<String, dynamic>? pose;
+  final Map<String, dynamic>? planned;
+  final Map<String, dynamic>? smoothed;
+  final Offset? person;
+  final Offset? goal;
+
+  OccupancyPainter(this.map, this.pose, this.planned, this.smoothed, {
+    this.person, this.goal,
+  });
+
+  ({int width, int height, double resolution, double unit, Offset origin,
+    Offset offset, List<dynamic> cells})? _layout(Size size) {
+    final info = map['info'];
+    final cells = map['data'];
+    if (info is! Map || cells is! List) return null;
+    final w = (info['width'] as num?)?.toInt() ?? 0;
+    final h = (info['height'] as num?)?.toInt() ?? 0;
+    final resolution = (info['resolution'] as num?)?.toDouble() ?? 0;
+    if (w <= 0 || h <= 0 || resolution <= 0 || cells.length < w * h || size.isEmpty) {
+      return null;
+    }
+    final origin = info['origin'];
+    final pos = origin is Map ? origin['position'] : null;
+    final ox = pos is Map ? (pos['x'] as num?)?.toDouble() ?? 0 : 0.0;
+    final oy = pos is Map ? (pos['y'] as num?)?.toDouble() ?? 0 : 0.0;
+    final unit = math.min(size.width / w, size.height / h);
+    return (
+      width: w, height: h, resolution: resolution, unit: unit, cells: cells,
+      origin: Offset(ox, oy),
+      offset: Offset((size.width - w * unit) / 2, (size.height - h * unit) / 2),
+    );
+  }
+
+  Offset? goalAt(Offset point, Size size) {
+    final grid = _layout(size);
+    if (grid == null) return null;
+    final pixel = (point - grid.offset) / grid.unit;
+    final column = pixel.dx.floor();
+    final row = grid.height - 1 - pixel.dy.floor();
+    if (column < 0 || column >= grid.width || row < 0 || row >= grid.height) {
+      return null;
+    }
+    final occupancy = grid.cells[row * grid.width + column];
+    if (occupancy is! num || occupancy < 0 || occupancy >= 50) return null;
+    return grid.origin + Offset(column + 0.5, row + 0.5) * grid.resolution;
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final grid = _layout(size);
+    if (grid == null) return;
+    final w = grid.width;
+    final h = grid.height;
+    final unit = grid.unit;
+    final left = grid.offset.dx;
+    final top = grid.offset.dy;
+    canvas.drawRect(Rect.fromLTWH(left, top, w * unit, h * unit), Paint()..color = Colors.grey.shade700);
+    final free = Paint()..color = const Color(0xFFF5F7F9);
+    final occupied = Paint()..color = const Color(0xFF1A2533);
+    final stride = math.max(1, (math.max(w, h) / 400).ceil());
+    for (var y = 0; y < h; y += stride) {
+      for (var x = 0; x < w; x += stride) {
+        final value = (grid.cells[y * w + x] as num).toInt();
+        if (value < 0) continue;
+        canvas.drawRect(
+          Rect.fromLTWH(left + x * unit,
+              top + (h - y - stride) * unit,
+              stride * unit, stride * unit),
+          value >= 50 ? occupied : free,
+        );
+      }
+    }
+    Offset pixel(double x, double y) => Offset(
+      left + (x - grid.origin.dx) / grid.resolution * unit,
+      top + (h - (y - grid.origin.dy) / grid.resolution) * unit,
+    );
+    void drawPath(Map<String, dynamic>? msg, Color color, {bool dashed = false}) {
+      final poses = msg?['poses'];
+      if (poses is! List || poses.isEmpty) return;
+      final line = Path();
+      var first = true;
+      for (final item in poses) {
+        if (item is! Map) continue;
+        final p = item['pose'];
+        final position = p is Map ? p['position'] : null;
+        if (position is! Map) continue;
+        final x = (position['x'] as num?)?.toDouble();
+        final y = (position['y'] as num?)?.toDouble();
+        if (x == null || y == null) continue;
+        final pt = pixel(x, y);
+        if (first) { line.moveTo(pt.dx, pt.dy); first = false; }
+        else { line.lineTo(pt.dx, pt.dy); }
+      }
+      final paint = Paint()
+        ..color = color
+        ..strokeWidth = dashed ? 2.0 : 3.5
+        ..style = PaintingStyle.stroke;
+      if (!dashed) {
+        canvas.drawPath(line, paint);
+        return;
+      }
+      for (final segment in line.computeMetrics()) {
+        for (var start = 0.0; start < segment.length; start += 10) {
+          canvas.drawPath(segment.extractPath(start, math.min(start + 6, segment.length)), paint);
+        }
+      }
+    }
+    drawPath(smoothed, smoothRouteColor);
+    drawPath(planned, red, dashed: true);
+    final target = goal;
+    if (target != null) {
+      final point = pixel(target.dx, target.dy);
+      final marker = Paint()..color = mint..strokeWidth = 2.5;
+      canvas.drawLine(point - const Offset(7, 0), point + const Offset(7, 0), marker);
+      canvas.drawLine(point - const Offset(0, 7), point + const Offset(0, 7), marker);
+    }
+    final detection = person;
+    if (detection != null) {
+      final point = pixel(detection.dx, detection.dy);
+      final diamond = Path()
+        ..moveTo(point.dx, point.dy - 10)
+        ..lineTo(point.dx + 10, point.dy)
+        ..lineTo(point.dx, point.dy + 10)
+        ..lineTo(point.dx - 10, point.dy)
+        ..close();
+      // An outline keeps the goal cross visible when the person and goal coincide.
+      canvas.drawPath(diamond, Paint()
+        ..color = personMarkColor..style = PaintingStyle.stroke..strokeWidth = 2.5);
+    }
+    final poseOuter = pose?['pose'];
+    final robot = poseOuter is Map ? poseOuter['pose'] : null;
+    final robotPos = robot is Map ? robot['position'] : null;
+    if (robotPos is Map) {
+      final x = (robotPos['x'] as num?)?.toDouble();
+      final y = (robotPos['y'] as num?)?.toDouble();
+      if (x != null && y != null) {
+        final point = pixel(x, y);
+        canvas.drawCircle(point, 7, Paint()..color = sky);
+        canvas.drawCircle(point, 10, Paint()
+          ..color = sky..strokeWidth = 2..style = PaintingStyle.stroke);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant OccupancyPainter oldDelegate) =>
+      oldDelegate.map != map ||
+      oldDelegate.pose != pose ||
+      oldDelegate.planned != planned ||
+      oldDelegate.smoothed != smoothed ||
+      oldDelegate.person != person ||
+      oldDelegate.goal != goal;
+}

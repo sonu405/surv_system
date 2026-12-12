@@ -2,7 +2,7 @@ import os
 import heapq
 import yaml
 import numpy as np
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, label
 from ament_index_python.packages import get_package_share_directory
 
 import rclpy
@@ -10,6 +10,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 from nav_msgs.msg import OccupancyGrid, Path
+from std_srvs.srv import SetBool
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 import tf2_ros
 
@@ -43,38 +44,66 @@ class GridMap:
 
         # Hard traversability grid: must have at least min_clearance
         self.traversable = (self.clearance >= self.min_clearance)
+        self.regions, _ = label(self.traversable, structure=np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]]))
 
     def is_free(self, i: int, j: int) -> bool:
         return (0 <= i < self.W and 0 <= j < self.H and self.traversable[i, j])
 
-    def find_nearest_free(self, i: int, j: int, max_radius: int = 120):
+    def can_step(self, start, end):
+        i, j = start
+        ni, nj = end
+        return (self.is_free(ni, nj) and
+                (i == ni or j == nj or (self.is_free(i, nj) and self.is_free(ni, j))))
+
+    def segment_is_free(self, start, end):
+        """Check the cells crossed by the segment, including both sides of a corner."""
+        i, j = self.world_to_cell(*start)
+        goal_i, goal_j = self.world_to_cell(*end)
+        if not self.is_free(i, j):
+            return False
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        step_x, step_y = (1 if dx > 0 else -1), (1 if dy > 0 else -1)
+        while (i, j) != (goal_i, goal_j):
+            cross_x = ((self.origin_x + (i + (step_x > 0)) * self.resolution - start[0]) / dx
+                       if i != goal_i else np.inf)
+            cross_y = ((self.origin_y + (j + (step_y > 0)) * self.resolution - start[1]) / dy
+                       if j != goal_j else np.inf)
+            ni = i + step_x if cross_x <= cross_y + 1e-9 else i
+            nj = j + step_y if cross_y <= cross_x + 1e-9 else j
+            if not self.can_step((i, j), (ni, nj)):
+                return False
+            i, j = ni, nj
+        return True
+
+    def find_nearest_free(self, i: int, j: int, max_radius: int = 120, region=None):
         # Clamp initial search point to map bounds
         ci = max(0, min(self.W - 1, i))
         cj = max(0, min(self.H - 1, j))
 
-        if self.is_free(ci, cj):
+        if self.is_free(ci, cj) and (region is None or self.regions[ci, cj] == region):
             return ci, cj
 
-        best, best_d = (ci, cj), self.clearance[ci, cj]
+        best, best_d = None, 0.0
         for r in range(1, max_radius + 1):
             for di in range(-r, r + 1):
                 for dj in range(-r, r + 1):
                     if max(abs(di), abs(dj)) == r:
                         ni, nj = ci + di, cj + dj
-                        if 0 <= ni < self.W and 0 <= nj < self.H:
+                        if (0 <= ni < self.W and 0 <= nj < self.H
+                                and (region is None or self.regions[ni, nj] == region)):
                             d = self.clearance[ni, nj]
                             if d > best_d:
                                 best_d = d
                                 best = (ni, nj)
             if best_d >= self.min_clearance:
                 return best
-        return best if self.is_free(*best) else None
+        return None
 
     def neighbors(self, i: int, j: int, connectivity: int = 8):
         moves = self.MOVES_8 if connectivity == 8 else self.MOVES_4
         for di, dj in moves:
             ni, nj = i + di, j + dj
-            if self.is_free(ni, nj):
+            if self.can_step((i, j), (ni, nj)):
                 # Base step distance
                 step = self.cell_size * (np.sqrt(2) if di != 0 and dj != 0 else 1.0)
                 # Clearance penalty: repels paths away from walls and corners
@@ -156,41 +185,8 @@ class WaypointPruner:
     def __init__(self, grid_map: GridMap):
         self.map = grid_map
 
-    @staticmethod
-    def _bresenham(x0, y0, x1, y1):
-        cells = []
-        dx = abs(x1 - x0)
-        dy = abs(y1 - y0)
-        x, y = x0, y0
-        sx = 1 if x1 > x0 else -1
-        sy = 1 if y1 > y0 else -1
-
-        if dx >= dy:
-            err = dx // 2
-            while x != x1:
-                cells.append((x, y))
-                err -= dy
-                if err < 0:
-                    y += sy
-                    err += dx
-                x += sx
-        else:
-            err = dy // 2
-            while y != y1:
-                cells.append((x, y))
-                err -= dx
-                if err < 0:
-                    x += sx
-                    err += dy
-                y += sy
-        cells.append((x1, y1))
-        return cells
-
     def _los(self, a: tuple, b: tuple) -> bool:
-        for ci, cj in self._bresenham(a[0], a[1], b[0], b[1]):
-            if not self.map.is_free(ci, cj):
-                return False
-        return True
+        return self.map.segment_is_free(self.map.cell_to_world(*a), self.map.cell_to_world(*b))
 
     def prune(self, path: list) -> list:
         if len(path) <= 2:
@@ -212,15 +208,15 @@ class PlannerNode(Node):
     def __init__(self):
         super().__init__('planner_node')
 
-        # Safety clearance parameters:
-        # TurtleBot 4 radius = 0.17m. min_clearance=0.25m guarantees robot chassis never touches.
-        # safety_dist=0.85m creates an obstacle repulsion potential field pushing paths toward open space.
+        # Leave extra space for the footprint, map discretization, and tracking error.
         self.declare_parameter('min_clearance', 0.25)
         self.declare_parameter('safety_dist', 0.85)
         self.declare_parameter('goal_topic', '/goal_pose')
         self.declare_parameter('default_start_x', 0.0)
         self.declare_parameter('default_start_y', 0.0)
         self.declare_parameter('map_yaml', '')
+        self.declare_parameter('load_fallback_map', True)
+        self.declare_parameter('require_localization', False)
 
         self.min_clearance = self.get_parameter('min_clearance').value
         self.safety_dist = self.get_parameter('safety_dist').value
@@ -231,6 +227,9 @@ class PlannerNode(Node):
 
         self.grid_map = None
         self.current_pose = None
+        self.pending_goal = None
+        self.reset_hold = False
+        self.wait_for_manual_goal = False
         self.fallback_occ = None
         self.has_external_map = False
 
@@ -251,12 +250,14 @@ class PlannerNode(Node):
 
         self.goal_sub = self.create_subscription(
             PoseStamped, goal_topic, self.goal_callback, 10)
+        self.create_subscription(PoseStamped, '/manual_goal_pose', self.manual_goal_callback, 10)
+        self.create_service(SetBool, '~/reset_hold', self.on_reset_hold)
         # Also subscribe to /yolo_pose in case perception sends there
         if goal_topic != '/yolo_pose':
             self.create_subscription(PoseStamped, '/yolo_pose', self.goal_callback, 10)
 
         self.raw_path_pub = self.create_publisher(Path, '/raw_path', 10)
-        self.path_pub = self.create_publisher(Path, '/planned_path', 10)
+        self.path_pub = self.create_publisher(Path, '/planned_path', map_qos)
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
@@ -271,10 +272,11 @@ class PlannerNode(Node):
             except Exception:
                 pass
 
-        if map_yaml and os.path.exists(map_yaml):
+        if self.get_parameter('load_fallback_map').value and map_yaml and os.path.exists(map_yaml):
             self.load_map_from_yaml(map_yaml)
 
         self.map_timer = self.create_timer(2.0, self._publish_fallback_map)
+        self.plan_timer = self.create_timer(0.5, self.plan_pending_goal)
 
         self.get_logger().info(
             f'PlannerNode initialized (Safe A* with Obstacle Repulsion, min_clearance={self.min_clearance}m)')
@@ -327,9 +329,9 @@ class PlannerNode(Node):
 
     def map_callback(self, msg: OccupancyGrid):
         # Ignore our own published fallback map
-        if self.fallback_occ is not None and len(msg.data) == len(self.fallback_occ.data):
-            if abs(msg.info.origin.position.x - self.fallback_occ.info.origin.position.x) < 1e-4:
-                return
+        if (self.fallback_occ is not None and
+                msg.info == self.fallback_occ.info and msg.data == self.fallback_occ.data):
+            return
         self.has_external_map = True
         self.grid_map = GridMap(msg, min_clearance=self.min_clearance, safety_dist=self.safety_dist)
         self.get_logger().info(
@@ -344,27 +346,58 @@ class PlannerNode(Node):
             f'Start pose updated from RViz (2D Pose Estimate): [{self.current_pose[0]:.2f}, {self.current_pose[1]:.2f}]')
 
     def get_robot_pose(self):
-        if self.current_pose is not None:
-            return self.current_pose
         try:
             t = self.tf_buffer.lookup_transform('map', 'base_link', rclpy.time.Time())
             return (t.transform.translation.x, t.transform.translation.y)
         except Exception:
             pass
-        self.get_logger().info(
-            f'No AMCL/TF pose; using default start: [{self.default_start_x:.2f}, {self.default_start_y:.2f}]')
+        if self.get_parameter('require_localization').value:
+            return None
+        if self.current_pose is not None:
+            return self.current_pose
         return (self.default_start_x, self.default_start_y)
 
-    def goal_callback(self, msg: PoseStamped):
-        if self.grid_map is None:
-            self.get_logger().warning('No map received yet. Cannot plan.')
-            return
+    def on_reset_hold(self, request, response):
+        self.reset_hold = request.data
+        if self.reset_hold:
+            self.pending_goal = None
+            self.wait_for_manual_goal = True
+            self.cancel_route('Route cleared for robot reset.')
+        response.success = True
+        return response
 
+    def manual_goal_callback(self, msg: PoseStamped):
+        if not self.reset_hold:
+            self.wait_for_manual_goal = False
+            self.goal_callback(msg)
+
+    def goal_callback(self, msg: PoseStamped):
+        if self.reset_hold or self.wait_for_manual_goal:
+            return
+        self.pending_goal = msg
+        self.plan_pending_goal()
+
+    def cancel_route(self, reason):
+        self.get_logger().warning(reason)
+        path = Path()
+        path.header.frame_id = 'map'
+        path.header.stamp = self.get_clock().now().to_msg()
+        self.raw_path_pub.publish(path)
+        self.path_pub.publish(path)
+
+    def plan_pending_goal(self):
+        if self.pending_goal is None:
+            return
+        if self.grid_map is None:
+            self.get_logger().info('Goal queued until the map is available.', throttle_duration_sec=5.0)
+            return
         start_xy = self.get_robot_pose()
         if start_xy is None:
-            self.get_logger().warning('No robot pose available. Cannot plan.')
+            self.get_logger().info('Goal queued until the robot is localized.', throttle_duration_sec=5.0)
             return
 
+        msg = self.pending_goal
+        self.pending_goal = None
         goal_xy = (msg.pose.position.x, msg.pose.position.y)
         self.get_logger().info(
             f'Planning: [{start_xy[0]:.2f}, {start_xy[1]:.2f}] -> [{goal_xy[0]:.2f}, {goal_xy[1]:.2f}]')
@@ -373,24 +406,22 @@ class PlannerNode(Node):
         goal_cell = self.grid_map.world_to_cell(*goal_xy)
 
         if not self.grid_map.is_free(*start_cell):
-            free_start = self.grid_map.find_nearest_free(*start_cell)
-            if free_start is None:
-                self.get_logger().error(f'Start cell {start_cell} is occupied and no free neighbor found.')
-                return
-            start_cell = free_start
+            self.cancel_route(f'Robot cell {start_cell} has insufficient clearance.')
+            return
 
-        if not self.grid_map.is_free(*goal_cell):
-            free_goal = self.grid_map.find_nearest_free(*goal_cell)
-            if free_goal is None:
-                self.get_logger().error(f'Goal cell {goal_cell} is occupied and no free neighbor found.')
-                return
-            goal_cell = free_goal
+        # A free cell across a solid barrier is still unreachable from the robot.
+        start_region = self.grid_map.regions[start_cell]
+        reachable_goal = self.grid_map.find_nearest_free(*goal_cell, region=start_region)
+        if reachable_goal is None:
+            self.cancel_route(f'No reachable cell near goal {goal_cell}.')
+            return
+        goal_cell = reachable_goal
 
         planner = AStarPlanner(self.grid_map)
         raw_path = planner.plan(start_cell, goal_cell)
 
         if not raw_path:
-            self.get_logger().error('A* failed to find a path.')
+            self.cancel_route('A* failed to find a path.')
             return
 
         # Publish raw grid path for visualization/debugging
@@ -431,8 +462,6 @@ class PlannerNode(Node):
         self.path_pub.publish(path_msg)
         self.get_logger().info(f'Published /planned_path with {len(path_msg.poses)} waypoints')
 
-        # Update current pose to the destination for smooth subsequent queries
-        self.current_pose = (goal_xy[0], goal_xy[1])
 
 
 def main(args=None):
@@ -440,11 +469,11 @@ def main(args=None):
     node = PlannerNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

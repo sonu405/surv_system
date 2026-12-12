@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
 import os
 import math
-import numpy as np
+import xml.etree.ElementTree as ET
 
-# ---- The walking person ----------------------------------------------
+import numpy as np
+from PIL import Image
+
+# ---- Simulated person ----------------------------------------------
+# Gazebo world coordinates in meters. The approach route detours around the shop.
+ACTOR_STAND_XY = (-1.2, 1.7)
+ACTOR_SECOND_XY = (1.2, 1.7)
+ACTOR_WALKS = False  # True restores the uninterrupted legacy walk cycle.
+
 ACTOR_SCALE = 1.0        # keep skin and animation scale equal
 ACTOR_Z = 1.0            # walk.dae origin is near hip height; tune until the feet touch the floor
 SHOW_HEIGHT_REF = True # True adds a 1.8 m red pole to compare the person against
@@ -91,7 +99,7 @@ def create_camera_model(name, x, y, z, target_x, target_y, target_z=1.0):
         </visual>
         <sensor type="camera" name="{name}_sensor">
           <topic>{camera_topic(name)}</topic>
-          <update_rate>20.0</update_rate>
+          <update_rate>10.0</update_rate>
           <camera name="head">
             <horizontal_fov>{HFOV}</horizontal_fov>
             <image>
@@ -221,6 +229,124 @@ WORLD_ENVIRONMENT = """
 ACTOR_MESH = "https://fuel.gazebosim.org/1.0/Mingfei/models/actor/tip/files/meshes/walk.dae"
 
 
+def actor_motion_script():
+    """Hold the actor in place or run the standing/walking cycle."""
+    first_stand_seconds = 10.0
+    stand_seconds = 5.0
+    walk_seconds = 60.0
+    laps = 8
+    waypoints_per_lap = 12
+    radius_x, radius_y = 0.9, 1.0
+    stand_x, stand_y = ACTOR_STAND_XY
+    center_x, center_y = stand_x, stand_y - radius_y
+    rest_pose = (stand_x, stand_y, 0.0)
+
+    def waypoint(seconds, x, y, yaw):
+        return (
+            f'          <waypoint><time>{seconds:.3f}</time>'
+            f'<pose>{x:.4f} {y:.4f} {ACTOR_Z} 0 0 {yaw:.4f}</pose></waypoint>'
+        )
+
+    if not ACTOR_WALKS:
+        return f"""      <script>
+        <loop>true</loop>
+        <delay_start>0.0</delay_start>
+        <auto_start>true</auto_start>
+        <trajectory id="0" type="standing">
+{waypoint(0.0, *rest_pose)}
+{waypoint(stand_seconds, *rest_pose)}
+        </trajectory>
+      </script>"""
+
+    # A closed oval is used when the walking cycle is enabled.
+    walk_waypoints = []
+    count = laps * waypoints_per_lap
+    for index in range(count):
+        phase = math.tau * (index % waypoints_per_lap) / waypoints_per_lap
+        x = center_x + radius_x * math.sin(phase)
+        y = center_y + radius_y * math.cos(phase)
+        yaw = math.atan2(-radius_y * math.sin(phase), radius_x * math.cos(phase))
+        walk_waypoints.append(waypoint(walk_seconds * index / count, x, y, yaw))
+    walk_waypoints.append(waypoint(walk_seconds, *rest_pose))
+
+    # Gazebo Sim 10 applies the start delay once. It holds the first pose during
+    # the delay, then loops the two local-time trajectories below.
+    walk = "\n".join(walk_waypoints)
+    return f"""      <script>
+        <loop>true</loop>
+        <delay_start>{first_stand_seconds - stand_seconds:.1f}</delay_start>
+        <auto_start>true</auto_start>
+        <trajectory id="0" type="standing">
+{waypoint(0.0, *rest_pose)}
+{waypoint(stand_seconds, *rest_pose)}
+        </trajectory>
+        <trajectory id="1" type="walking">
+{walk}
+        </trajectory>
+      </script>"""
+
+
+def actor_motion_plugin():
+    if ACTOR_WALKS:
+        return ''
+    first_x, first_y = ACTOR_STAND_XY
+    second_x, second_y = ACTOR_SECOND_XY
+    return f"""      <plugin filename="gz-sim-python-system-loader-system"
+              name="gz::sim::systems::PythonSystemLoader">
+        <module_name>surveillance_sim.actor_motion</module_name>
+        <first_x>{first_x}</first_x><first_y>{first_y}</first_y>
+        <second_x>{second_x}</second_x><second_y>{second_y}</second_y>
+        <height>{ACTOR_Z}</height>
+      </plugin>"""
+
+
+def write_navigation_map(out_dir, perimeter, arena_links):
+    """Rasterize the SDF collision boxes in the map frame used by AMCL."""
+    resolution = 0.05
+    world_x, world_y = -20.0, -15.0
+    # The map origin in world coordinates is relative to the robot's default spawn.
+    spawn_x, spawn_y = -8.0, -3.0
+    width, height = 820, 620
+    xs = world_x + (np.arange(width) + 0.5) * resolution
+    ys = world_y + (np.arange(height) + 0.5) * resolution
+    x, y = np.meshgrid(xs, ys)
+
+    inside = np.zeros(x.shape, dtype=bool)
+    for (x0, y0), (x1, y1) in zip(perimeter, perimeter[1:] + perimeter[:1]):
+        if y0 != y1:
+            inside ^= ((y0 > y) != (y1 > y)) & (x < x0 + (y-y0)*(x1-x0)/(y1-y0))
+    pixels = np.where(inside, 254, 205).astype(np.uint8)
+
+    # Include any pixel whose square can intersect a collision footprint.
+    cell_margin = resolution / math.sqrt(2.0)
+    for link in ET.fromstring('<model>' + ''.join(arena_links) + '</model>'):
+        collision = link.find('collision/geometry/box/size')
+        if collision is None:
+            continue
+        cx, cy, cz, roll, pitch, yaw = map(float, link.findtext('pose').split())
+        dx, dy, dz = map(float, collision.text.split())
+        if roll or pitch:
+            raise ValueError(f"Navigation map requires level collision boxes: {link.get('name')}")
+        if cz - dz / 2.0 > 0.42 or cz + dz / 2.0 <= 0.0:
+            continue
+        c, s = math.cos(yaw), math.sin(yaw)
+        along = (x - cx)*c + (y - cy)*s
+        across = -(x - cx)*s + (y - cy)*c
+        hits = (np.abs(along) <= dx / 2 + cell_margin) & (np.abs(across) <= dy / 2 + cell_margin)
+        pixels[hits] = 0
+
+    Image.fromarray(np.flipud(pixels)).save(os.path.join(out_dir, 'arena_nav.png'))
+    with open(os.path.join(out_dir, 'arena_nav.yaml'), 'w') as f:
+        f.write(f"""image: arena_nav.png
+mode: trinary
+resolution: {resolution}
+origin: [{world_x - spawn_x}, {world_y - spawn_y}, 0.0]
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.196
+""")
+
+
 def generate_world():
     links = []
 
@@ -261,6 +387,11 @@ def generate_world():
     sdf_content = f"""<?xml version="1.0" ?>
 <sdf version="1.6">
   <world name="surveillance_arena">
+
+    <physics name="surveillance_physics" type="ignored">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
 {WORLD_SYSTEMS}
 {WORLD_ENVIRONMENT}
     <model name="arena_structures">
@@ -280,17 +411,12 @@ def generate_world():
         <scale>{ACTOR_SCALE}</scale>
         <interpolate_x>true</interpolate_x>
       </animation>
-      <script>
-        <loop>true</loop>
-        <auto_start>true</auto_start>
-        <trajectory id="0" type="walking">
-          <waypoint><time>0.0</time><pose>-2.5 -4.0 {ACTOR_Z} 0 0 0.5</pose></waypoint>
-          <waypoint><time>4.0</time><pose>1.5 -1.5 {ACTOR_Z} 0 0 0.8</pose></waypoint>
-          <waypoint><time>8.0</time><pose>2.5 2.0 {ACTOR_Z} 0 0 2.5</pose></waypoint>
-          <waypoint><time>12.0</time><pose>-1.0 0.5 {ACTOR_Z} 0 0 -1.8</pose></waypoint>
-          <waypoint><time>16.0</time><pose>-2.5 -4.0 {ACTOR_Z} 0 0 -1.0</pose></waypoint>
-        </trajectory>
-      </script>
+      <animation name="standing">
+        <filename>{ACTOR_MESH.replace("walk.dae", "stand.dae")}</filename>
+        <scale>{ACTOR_SCALE}</scale>
+      </animation>
+{actor_motion_script()}
+{actor_motion_plugin()}
     </actor>
 
   </world>
@@ -305,6 +431,7 @@ def generate_world():
     print(f"Generated world at: {os.path.abspath(out_path)}")
 
     write_calibration(os.path.join(out_dir, "camera_calibration.yaml"))
+    write_navigation_map(out_dir, perimeter_pts, links)
 
 
 if __name__ == "__main__":
