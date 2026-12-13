@@ -33,6 +33,13 @@ const _personCommandTopic = '/manual_person_goal';
 const _personApproachTopic = '/person_approach_goal';
 const _actorMapTopic = '/surveillance/person/map_pose';
 const _personStatusTopic = '/surveillance_cycle/person_status';
+const _trackCameraTopic = '/person_track/cameras';
+const _trackCameraLabels = {
+  'cam_pillar_north': 'Overhead',
+  'cam_shed_sw': 'Southwest shed',
+  'cam_building_se': 'Southeast building',
+  'robot': 'TurtleBot',
+};
 
 enum _MapSelection { none, robot, person }
 
@@ -56,6 +63,7 @@ const topicTypes = {
   southeastCameraTopic: 'sensor_msgs/msg/CompressedImage',
   '/person_activity': 'std_msgs/msg/String',
   '/person_map': 'geometry_msgs/msg/PointStamped',
+  _trackCameraTopic: 'std_msgs/msg/String',
   '/goal_pose': 'geometry_msgs/msg/PoseStamped',
   '/manual_goal_pose': 'geometry_msgs/msg/PoseStamped',
   _personApproachTopic: 'geometry_msgs/msg/PoseStamped',
@@ -82,7 +90,8 @@ const topicDescriptions = {
   southwestCameraTopic: 'Southwest shed camera, streamed from the Camera page',
   southeastCameraTopic: 'Southeast building camera, streamed from the Camera page',
   '/person_activity': 'Published when a person is detected',
-  '/person_map': 'Live camera estimate in map coordinates',
+  '/person_map': 'Kalman-filtered person position in map coordinates',
+  _trackCameraTopic: 'Cameras contributing to the person track',
   '/goal_pose': 'Latest robot navigation target from YOLO or the map control',
   '/manual_goal_pose': 'Latest goal selected on the navigation map',
   _personApproachTopic: 'Latest robot approach to a manually placed person',
@@ -189,6 +198,7 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
   Map<String, dynamic>? _planned;
   Map<String, dynamic>? _smoothed;
   Offset? _personOnMap;
+  String? _trackCameras;
   Offset? _actorOnMap;
   String? _personStatus;
   Offset? _navigationGoal;
@@ -219,7 +229,8 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
       if (!mounted) return;
       if (_connection != 'Connected') {
         final last = _lastConnectionTry;
-        if (last == null || DateTime.now().difference(last).inSeconds >= 4) {
+        if (_connection != 'Port in use' &&
+            (last == null || DateTime.now().difference(last).inSeconds >= 4)) {
           unawaited(_connect());
         }
       } else {
@@ -230,8 +241,11 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
     });
     _mapRetry = Timer.periodic(const Duration(seconds: 6), (_) => _requestMap());
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(_connect());
-      if (_autoStart) unawaited(_startAll());
+      if (_autoStart) {
+        unawaited(_startAll());
+      } else {
+        unawaited(_connect());
+      }
     });
   }
 
@@ -283,20 +297,24 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
     return false;
   }
 
-  Future<Set<String>> _visibleNodes() async {
+  Future<String?> _queryRos(List<String> args) async {
     try {
       final result = await Process.run(
         '/bin/bash',
-        ['--noprofile', '--norc', '-c',
-         r'source "$1/env.sh" && ros2 node list --no-daemon', 'sentinel-ros', _repoPath],
+        ['--noprofile', '--norc', '-c', r'source "$1/env.sh" && shift && ros2 "$@"',
+         'sentinel-ros', _repoPath, ...args],
         environment: _cleanRosEnvironment(),
         includeParentEnvironment: false,
       ).timeout(const Duration(seconds: 12));
-      if (result.exitCode != 0) return {};
-      return result.stdout.toString().split('\n').map((e) => e.trim()).toSet();
+      return result.exitCode == 0 ? result.stdout.toString().trim() : null;
     } catch (_) {
-      return {};
+      return null;
     }
+  }
+
+  Future<Set<String>> _visibleNodes() async {
+    final output = await _queryRos(['node', 'list', '--no-daemon', '--spin-time', '1']);
+    return output?.split('\n').map((name) => name.trim()).toSet() ?? {};
   }
 
   Future<bool> _portIsOpen() async {
@@ -310,12 +328,42 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
     }
   }
 
+  Future<bool> _hasWorkspaceBridge(Set<String> nodes) async {
+    for (final name in nodes.where((name) => name.endsWith('/rosbridge_websocket'))) {
+      final port = await _queryRos([
+        'param', 'get', name, 'port', '--hide-type', '--no-daemon',
+        '--spin-time', '1', '--timeout', '2', '--service-timeout', '3',
+      ]);
+      if (port == '9090') return true;
+    }
+    return false;
+  }
+
+  void _reportBridgeConflict() {
+    if (!mounted) return;
+    final channel = _channel;
+    final subscription = _wsSubscription;
+    _channel = null;
+    _wsSubscription = null;
+    if (subscription != null) unawaited(subscription.cancel());
+    if (channel != null) unawaited(_closeWebSocket(channel));
+    _log('rosbridge', 'Port 9090 is in use, but no bridge on that port is visible in the '
+        'workspace ROS domain. Stop the old bridge and start again.');
+    setState(() {
+      _states['rosbridge'] = 'Error';
+      _connection = 'Port in use';
+      _selectedLog = 'rosbridge';
+      _clearNavigationSnapshot();
+    });
+    _selectPage(1);
+  }
+
   String _shellCommand(String key) {
     switch (key) {
       case 'simulation':
         return r'source "$1/env.sh" && exec ros2 launch surveillance_sim sim_launch.py';
       case 'rosbridge':
-        return r'source "$1/env.sh" && exec ros2 launch rosbridge_server rosbridge_websocket_launch.xml';
+        return r'source "$1/env.sh" && exec ros2 launch rosbridge_server rosbridge_websocket_launch.xml address:=127.0.0.1';
       default:
         throw ArgumentError('Unknown process: $key');
     }
@@ -330,6 +378,7 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
         _log('simulation', 'Repository not found: $_repoPath/env.sh');
         _states['simulation'] = 'Error';
         if (mounted) _selectPage(1);
+        unawaited(_connect());
         return;
       }
       // Clear old external markers before checking whether they still exist.
@@ -344,8 +393,14 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
       final bridgeExternal = await _portIsOpen();
       if (!mounted || generation != _launchGeneration) return;
       if (!_processes.containsKey('rosbridge') && bridgeExternal) {
+        final matches = await _hasWorkspaceBridge(nodes);
+        if (!mounted || generation != _launchGeneration) return;
+        if (!matches) {
+          _reportBridgeConflict();
+          return;
+        }
         _states['rosbridge'] = 'External';
-        _log('rosbridge', 'Already listening on port 9090. Reusing it.');
+        _log('rosbridge', 'Found rosbridge in the workspace ROS domain. Reusing it.');
       }
       if (!_processes.containsKey('simulation') &&
           nodes.any(const {'/robot_reset', '/mpc_path_follower', '/camera_bridge'}.contains)) {
@@ -549,6 +604,17 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
     }
   }
 
+  void _clearNavigationSnapshot() {
+    _map = null;
+    _amcl = null;
+    _planned = null;
+    _smoothed = null;
+    _navigationGoal = null;
+    _mapSelection = _MapSelection.none;
+    _lastSeen.clear();
+    _mapRequestId = null;
+  }
+
   Future<void> _connect() async {
     if (_connecting || !mounted) return;
     _connecting = true;
@@ -563,16 +629,23 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
       if (!mounted) return;
       setState(() {
         _connection = 'Connecting';
-        _mapRequestId = null;
+        _clearNavigationSnapshot();
         _resetTimeout?.cancel();
         _resetRequestId = null;
         _measuredSpeed = null;
         _navigationState = null;
         _cycleState = null;
+        _trackCameras = null;
         _onDemandCameraFrame = null;
-        _lastSeen.removeWhere((topic, _) => _onDemandCameraTopics.contains(topic));
         _resetSpeedControl();
       });
+      if (!_processes.containsKey('rosbridge') &&
+          await File('$_repoPath/env.sh').exists() && await _portIsOpen() &&
+          !await _hasWorkspaceBridge(await _visibleNodes())) {
+        _reportBridgeConflict();
+        return;
+      }
+      if (!mounted) return;
       final channel = widget.connect(Uri.parse('ws://127.0.0.1:9090'));
       candidate = channel;
       await channel.ready.timeout(const Duration(seconds: 4));
@@ -690,6 +763,12 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
             break;
           case '/person_map':
             _personOnMap = _mapCoordinates(msg, msg['point']);
+            break;
+          case _trackCameraTopic:
+            final sources = msg['data'];
+            _trackCameras = sources is String && sources.isNotEmpty
+                ? sources.split(', ').map((name) => _trackCameraLabels[name] ?? name).join(', ')
+                : null;
             break;
           case _actorMapTopic:
             _actorOnMap = _mapCoordinates(msg, msg['point']);
@@ -933,7 +1012,11 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
               style: TextStyle(color: muted, fontSize: 12)),
         ],
       )),
-      _badge(_connection == 'Connected' ? 'ROSBRIDGE ONLINE' : 'RECONNECTING',
+      _badge(switch (_connection) {
+          'Connected' => 'ROSBRIDGE ONLINE',
+          'Port in use' => 'ROSBRIDGE PORT IN USE',
+          _ => 'RECONNECTING',
+        },
           _connection == 'Connected' ? mint : yellow),
       const SizedBox(width: 12),
       IconButton(tooltip: 'Reconnect WebSocket', onPressed: () => unawaited(_connect()),
@@ -1205,6 +1288,8 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
     final activityLive = _active('/person_activity') && _activity.isNotEmpty;
     final label = activityLive ? _activity.first.label.trim() : 'Waiting';
     final detectionStatus = annotatedLive ? 'NO RECENT DETECTION' : 'WAITING FOR YOLO';
+    final track = _connection == 'Connected' && _active('/person_map') ? _personOnMap : null;
+    final trackCameras = _active(_trackCameraTopic) ? _trackCameras : null;
     final activityKey = label.toLowerCase();
     final isStaying = activityKey == 'staying';
     final isRunning = activityKey == 'running';
@@ -1235,8 +1320,8 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
             else
               Image.memory(displayedFrame, gaplessPlayback: true, fit: BoxFit.contain),
             Positioned(top: 13, left: 13,
-                child: _badge(cameraLive ? 'LIVE CAMERA' : 'CAMERA NOT LIVE',
-                    cameraLive ? mint : yellow)),
+                child: _badge(annotatedLive || cameraLive ? 'LIVE CAMERA' : 'CAMERA NOT LIVE',
+                    annotatedLive || cameraLive ? mint : yellow)),
             Positioned(bottom: 13, left: 13, right: 13,
               child: Align(alignment: Alignment.bottomLeft,
                 child: Container(
@@ -1283,13 +1368,12 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
             activityLive ? mint : yellow),
       const SizedBox(height: 9),
       Text(
-        goalRecentlyPublished
-            ? 'A /goal_pose message was received recently. This is the system trigger.'
-            : isStaying && activityLive
-                ? 'Staying is an activity label. The YOLO node sends a goal only after its stay timer is satisfied.'
-                : 'Activity labels come from the existing YOLO node in ROS 2.',
+        track == null ? 'Waiting for a calibrated person detection.' : 'Kalman track ${_meters(track)}',
         style: const TextStyle(color: muted, fontSize: 12, height: 1.5),
       ),
+      if (track != null && trackCameras != null)
+        Text('Contributing cameras · $trackCameras',
+            style: const TextStyle(color: muted, fontSize: 12, height: 1.5)),
       const SizedBox(height: 15),
       const Divider(color: edge),
       const SizedBox(height: 13),
@@ -1310,14 +1394,14 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
           letterSpacing: 1.2)),
       const SizedBox(height: 7),
       const Text(
-        'Annotated images come from the ROS YOLO node. The raw camera is shown while annotations are loading.',
+        'YOLO shows a contributing camera when it sees the person. The map shows the filtered track.',
         style: TextStyle(color: muted, fontSize: 12, height: 1.5),
       ),
     ]));
 
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       _sectionTitle('YOLO activity monitor',
-          'Live detections and activity from the surveillance camera'),
+          'One person track from the surveillance and robot cameras'),
       Wrap(spacing: 9, runSpacing: 8, children: [
         _badge(cameraLive ? 'CAMERA LIVE' : 'NO CAMERA SIGNAL',
             cameraLive ? mint : yellow),
@@ -1483,7 +1567,7 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
         _map = _amcl = _planned = _smoothed = null;
         _personOnMap = _actorOnMap = _navigationGoal = null;
         _camera = _onDemandCameraFrame = _annotated = null;
-        _personStatus = _cycleState = _navigationState = null;
+        _personStatus = _cycleState = _navigationState = _trackCameras = null;
         _mapRequestId = null;
         _measuredSpeed = null;
         _awaitingManualGoal = false;

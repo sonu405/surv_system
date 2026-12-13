@@ -28,3 +28,8 @@ if [ -d "$_NAV_PREFIX/share/ament_index" ]; then
     export PATH="$_NAV_PREFIX/bin:$PATH"
 fi
 unset _NAV_PREFIX
+
+# Isolate the arena map, simulation clock and TF from other ROS projects.
+export ROS_DOMAIN_ID="${SENTINEL_ROS_DOMAIN_ID:-47}"
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+unset ROS_STATIC_PEERS ROS_LOCALHOST_ONLY

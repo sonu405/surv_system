@@ -210,6 +210,28 @@ void main() {
     }, createFile: (_) => _MissingWorkspaceFile());
   });
 
+  testWidgets('YOLO page shows one Kalman position and its contributing cameras', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1500, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final channel = _BridgeChannel();
+    await IOOverrides.runZoned(() async {
+      await tester.pumpWidget(SurveillanceDashboard(connect: (_) => channel));
+      await tester.pump();
+      await tester.tap(find.text('YOLO'));
+      channel.publish('/person_map', {
+        'header': {'frame_id': 'map'},
+        'point': {'x': 8.3, 'y': 3.6},
+      });
+      channel.publish('/person_track/cameras', {'data': 'cam_pillar_north, cam_building_se'});
+      channel.publish('/person_activity', {'data': 'Staying'});
+      await tester.pumpAndSettle();
+      expect(find.text('Kalman track (8.30, 3.60) m'), findsOneWidget);
+      expect(find.text('Contributing cameras · Overhead, Southeast building'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      unawaited(channel.incoming.close());
+    }, createFile: (_) => _MissingWorkspaceFile());
+  });
+
   testWidgets('Speed entry accepts values above the old limit and waits for confirmation', (tester) async {
     await tester.binding.setSurfaceSize(const Size(1100, 720));
     addTearDown(() => tester.binding.setSurfaceSize(null));

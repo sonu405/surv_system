@@ -146,6 +146,8 @@ def generate_launch_description():
             'use_sim_time': True,
             'goal_standoff': 0.80,
             'compressed_input': '/dashboard_camera/image/compressed',
+            'fuse_fixed_cameras': True,
+            'robot_camera_topic': '/rgbd_camera/image/compressed',
             # Preserve detail on the small, obliquely viewed actor.
             'inference_size': 960,
             'automatic_goals': actor_plugin is None,
