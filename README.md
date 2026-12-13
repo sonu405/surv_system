@@ -14,53 +14,64 @@ Sentinel uses Gazebo to simulate a surveillance camera, a walking person, and a 
 | [`src/control/`](src/control/) | MPC path follower and lidar-based velocity guard |
 | [`docs/`](docs/) | Project notes and design material |
 
-## Set up a Linux development machine
+## First-time setup
 
-Use a Linux desktop session with a working graphics stack. The project uses ROS 2 Lyrical at `/opt/ros/lyrical`, Gazebo Jetty, and the system Python interpreter that ROS was built against. The tested dashboard toolchain is Flutter 3.50 with Dart 3.14. Run `flutter doctor -v` and confirm that `flutter devices` lists Linux. [Flutter Linux setup](https://docs.flutter.dev/platform-integration/linux/setup)
+Use an Ubuntu 26.04 desktop session and a Bash terminal. Install ROS 2 Lyrical at `/opt/ros/lyrical` and set up Flutter for Linux desktop. The tested toolchain is Flutter 3.50 with Dart 3.14. Gazebo Jetty is provided by the Lyrical ROS–Gazebo packages. [ROS 2 installation](https://docs.ros.org/en/lyrical/Get-Started/Installation/Ubuntu-Install-Debs.html) · [Flutter Linux setup](https://docs.flutter.dev/platform-integration/linux/setup) · [ROS and Gazebo compatibility](https://gazebosim.org/docs/latest/ros_installation/)
 
-On Ubuntu with ROS Lyrical and its package sources configured, install the workspace setup tools and rosbridge:
+### 1. Clone the branch
 
 ```bash
-sudo apt install python3-venv python3-rosdep ros-lyrical-rosbridge-server
+git clone --branch h_flutter https://github.com/sonu405/surv_system.git
+cd surv_system
 ```
 
-Install the ROS dependencies from the workspace manifests. If this is the machine's first use of rosdep, run `sudo rosdep init` once before updating. Run the following from the repository root:
+The repository includes both the ROS workspace and the Flutter dashboard. Run the commands below from the `surv_system` repository root.
+
+### 2. Install dependencies
+
+After setting up the ROS apt repository, install the workspace tools, Gazebo integration, and rosbridge.
+
+```bash
+sudo apt update
+sudo apt install python3-venv python3-rosdep ros-lyrical-ros-gz ros-lyrical-rosbridge-server
+```
+
+Run `sudo rosdep init` once if rosdep has never been initialized on this machine. Then install the dependencies declared by the project and check that Flutter can target Linux.
 
 ```bash
 source /opt/ros/lyrical/setup.bash
 rosdep update
 rosdep install --from-paths src --ignore-src --rosdistro lyrical -y
+flutter doctor -v
+flutter devices
 ```
 
-The main runtime dependencies include `ros_gz_sim`, `ros_gz_bridge`, `ros_gz_image`, `compressed_image_transport`, `cv_bridge`, the TurtleBot 4 simulator and description, and the Nav2 map server, AMCL, and lifecycle manager. If rosdep cannot resolve a key, install the corresponding Lyrical package and verify it with `ros2 pkg prefix`.
+Confirm that `flutter devices` lists **Linux** before launching the dashboard. If rosdep cannot resolve a key, install the corresponding Lyrical package and verify it with `ros2 pkg prefix`.
 
-### Build the ROS workspace
-
-Run this once from the repository root:
+### 3. Build the workspace and prepare YOLO
 
 ```bash
 ./setup.sh
-```
-
-Setup creates a project virtual environment with access to the system ROS Python packages, installs the Python requirements, generates the world and map assets, and builds a symlink install. Keep the computer online for the initial Python and Flutter dependency downloads and for Gazebo Fuel's person meshes on the first simulation launch.
-
-The detector expects `models/yolov8n.pt` at the workspace root. For an offline run, place a compatible YOLOv8n weights file there in advance. To load it using Ultralytics during setup while online, run:
-
-```bash
 source env.sh
 mkdir -p models
 python -c 'from ultralytics import YOLO; YOLO("models/yolov8n.pt")'
 ```
 
-## Run the dashboard
+Setup creates the Python virtual environment, generates the Gazebo world and navigation map, and builds the ROS packages. The last command downloads and loads the model at `models/yolov8n.pt`. For an offline run, place compatible weights at that path in advance. Keep the first run online so Flutter can download its packages and Gazebo Fuel can cache the person meshes.
 
-From the repository root:
+### 4. Launch and check the simulation
+
+From the repository root in a fresh terminal, run:
 
 ```bash
 ./surveillance_dashboard/run_dashboard.sh
 ```
 
-The script locates the parent ROS workspace and runs Flutter on Linux. The dashboard starts rosbridge and the simulation, then connects to rosbridge at `ws://127.0.0.1:9090`. In **Launcher**, inspect each service's console when startup is slow. Use **Stop my processes** before closing the dashboard. Services started in a terminal can be stopped with Ctrl+C in that terminal.
+The dashboard starts rosbridge and Gazebo automatically. On the first launch, wait for the Linux build and the TurtleBot to spawn. Check for **Rosbridge Online** in **Launcher**, a live feed on **Camera**, and the arena and robot marker on **Map**. The planned and smoothed routes appear once the robot receives a goal. If a service fails to start, open its console in **Launcher** and see [Troubleshooting](#troubleshooting).
+
+## Run the dashboard again
+
+From the repository root, run `./surveillance_dashboard/run_dashboard.sh` directly. Use **Stop my processes** in **Launcher** before closing the dashboard. Stop services started in a terminal with Ctrl+C in that terminal.
 
 To point a standalone dashboard at a different ROS workspace, use the **ROS workspace** edit button in **Launcher** or set `SURVEILLANCE_ROS_WORKSPACE` to the absolute directory containing `env.sh` before running the script.
 
