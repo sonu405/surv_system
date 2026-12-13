@@ -23,13 +23,44 @@ const sky = Color(0xFF007E9E);
 const smoothRouteColor = Color(0xFF137A52);
 const personMarkColor = Color(0xFF9A5600);
 const robotController = '/mpc_path_follower';
+const surveillanceCameraTopic = '/dashboard_camera/image/compressed';
+const robotCameraTopic = '/rgbd_camera/image/compressed';
+const southwestCameraTopic = '/cam_shed_sw/image/compressed';
+const southeastCameraTopic = '/cam_building_se/image/compressed';
+const _onDemandCameraTopics = {robotCameraTopic, southwestCameraTopic, southeastCameraTopic};
+const _cameraPageIndex = 2;
+const _personCommandTopic = '/manual_person_goal';
+const _personApproachTopic = '/person_approach_goal';
+const _actorMapTopic = '/surveillance/person/map_pose';
+const _personStatusTopic = '/surveillance_cycle/person_status';
+
+enum _MapSelection { none, robot, person }
+
+enum _CameraView {
+  overhead('Overhead camera', 'Overhead surveillance camera', surveillanceCameraTopic),
+  robot('Robot camera', 'TurtleBot 4 front camera', robotCameraTopic),
+  southwest('Southwest shed', 'Arena view from the southwest shed', southwestCameraTopic),
+  southeast('Southeast building', 'Arena view from the southeast building', southeastCameraTopic);
+
+  const _CameraView(this.label, this.description, this.topic);
+
+  final String label;
+  final String description;
+  final String topic;
+}
 
 const topicTypes = {
-  '/dashboard_camera/image/compressed': 'sensor_msgs/msg/CompressedImage',
+  surveillanceCameraTopic: 'sensor_msgs/msg/CompressedImage',
+  robotCameraTopic: 'sensor_msgs/msg/CompressedImage',
+  southwestCameraTopic: 'sensor_msgs/msg/CompressedImage',
+  southeastCameraTopic: 'sensor_msgs/msg/CompressedImage',
   '/person_activity': 'std_msgs/msg/String',
   '/person_map': 'geometry_msgs/msg/PointStamped',
   '/goal_pose': 'geometry_msgs/msg/PoseStamped',
   '/manual_goal_pose': 'geometry_msgs/msg/PoseStamped',
+  _personApproachTopic: 'geometry_msgs/msg/PoseStamped',
+  _actorMapTopic: 'geometry_msgs/msg/PointStamped',
+  _personStatusTopic: 'std_msgs/msg/String',
   '/map': 'nav_msgs/msg/OccupancyGrid',
   '/amcl_pose': 'geometry_msgs/msg/PoseWithCovarianceStamped',
   '/odom': 'nav_msgs/msg/Odometry',
@@ -46,11 +77,17 @@ const retainedTopics = {
 };
 
 const topicDescriptions = {
-  '/dashboard_camera/image/compressed': 'Live surveillance camera',
+  surveillanceCameraTopic: 'Live surveillance camera',
+  robotCameraTopic: 'TurtleBot 4 front camera, streamed from the Camera page',
+  southwestCameraTopic: 'Southwest shed camera, streamed from the Camera page',
+  southeastCameraTopic: 'Southeast building camera, streamed from the Camera page',
   '/person_activity': 'Published when a person is detected',
   '/person_map': 'Live camera estimate in map coordinates',
   '/goal_pose': 'Latest robot navigation target from YOLO or the map control',
   '/manual_goal_pose': 'Latest goal selected on the navigation map',
+  _personApproachTopic: 'Latest robot approach to a manually placed person',
+  _actorMapTopic: 'Position of the person in Gazebo',
+  _personStatusTopic: 'Person placement updates',
   '/map': 'Static map retained for navigation',
   '/amcl_pose': 'Last AMCL estimate; updates as the robot moves',
   '/odom': 'Measured robot motion',
@@ -113,6 +150,7 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
   bool _startingAll = false;
   int _launchGeneration = 0;
   bool _stoppingAll = false;
+  bool _resettingSimulation = false;
   bool _autoStart = true;
   bool _connecting = false;
   WebSocketChannel? _channel;
@@ -143,14 +181,18 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
   final _lastSeen = <String, DateTime>{};
   final _activity = <ActivityEntry>[];
   Uint8List? _camera;
+  Uint8List? _onDemandCameraFrame;
+  _CameraView _cameraView = _CameraView.overhead;
   Uint8List? _annotated;
   Map<String, dynamic>? _map;
   Map<String, dynamic>? _amcl;
   Map<String, dynamic>? _planned;
   Map<String, dynamic>? _smoothed;
   Offset? _personOnMap;
+  Offset? _actorOnMap;
+  String? _personStatus;
   Offset? _navigationGoal;
-  bool _pickingGoal = false;
+  _MapSelection _mapSelection = _MapSelection.none;
 
   final _processes = <String, Process>{};
   final _states = <String, String>{for (final key in services.keys) key: 'Stopped'};
@@ -159,6 +201,11 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
 
   late String _repoPath;
   String get _home => Platform.environment['HOME'] ?? '/home/hamza';
+  String? get _onDemandCameraTopic =>
+      _page == _cameraPageIndex && _cameraView != _CameraView.overhead ? _cameraView.topic : null;
+  bool get _personWalking => _cycleState == 'person_preparing' || _cycleState == 'person_walking';
+  bool get _canResetSimulation => _processes.containsKey('simulation') &&
+      !_startingAll && !_stoppingAll && !_resettingSimulation && _resetRequestId == null;
 
   @override
   void initState() {
@@ -275,14 +322,14 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
   }
 
   Future<void> _startAll() async {
-    if (_startingAll || _stoppingAll) return;
+    if (_startingAll || _stoppingAll || _resettingSimulation) return;
     final generation = ++_launchGeneration;
     setState(() => _startingAll = true);
     try {
       if (!await File('$_repoPath/env.sh').exists()) {
         _log('simulation', 'Repository not found: $_repoPath/env.sh');
         _states['simulation'] = 'Error';
-        if (mounted) setState(() => _page = 1);
+        if (mounted) _selectPage(1);
         return;
       }
       // Clear old external markers before checking whether they still exist.
@@ -442,25 +489,56 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
     }
     _lastActivitySubscribe = now;
     for (final topic in topics) {
+      if (_onDemandCameraTopics.contains(topic) && topic != _onDemandCameraTopic) continue;
       final retained = retainedTopics.contains(topic);
       if (!force && (_active(topic) || (retained && _lastSeen.containsKey(topic)))) {
         continue;
       }
-      final id = 'sentinel-$topic';
-      if (!force) {
-        _channel!.sink.add(jsonEncode({'op': 'unsubscribe', 'id': id, 'topic': topic}));
-      }
-      _channel!.sink.add(jsonEncode({
-        'op': 'subscribe', 'id': id, 'topic': topic, 'type': topicTypes[topic],
-        'throttle_rate': topic.contains('compressed') ? 250 : 400,
-        'queue_length': 1,
-        if (retained) 'qos': {
-          'depth': 1, 'reliability': 'reliable', 'durability': 'transient_local',
-        } else if (topic.endsWith('/compressed')) 'qos': {
-          'depth': 1, 'reliability': 'best_effort', 'durability': 'volatile',
-        },
-      }));
+      if (!force) _unsubscribeTopic(topic);
+      _subscribeTopic(topic);
     }
+  }
+
+  void _subscribeTopic(String topic) {
+    final compressed = topic.endsWith('/compressed');
+    _channel?.sink.add(jsonEncode({
+      'op': 'subscribe', 'id': 'sentinel-$topic', 'topic': topic, 'type': topicTypes[topic],
+      'throttle_rate': compressed ? 250 : 400,
+      'queue_length': 1,
+      if (retainedTopics.contains(topic)) 'qos': {
+        'depth': 1, 'reliability': 'reliable', 'durability': 'transient_local',
+      } else if (compressed) 'qos': {
+        'depth': 1, 'reliability': 'best_effort', 'durability': 'volatile',
+      },
+    }));
+  }
+
+  void _unsubscribeTopic(String topic) {
+    _channel?.sink.add(jsonEncode({'op': 'unsubscribe', 'id': 'sentinel-$topic', 'topic': topic}));
+  }
+
+  void _selectPage(int page) {
+    if (_page == page) return;
+    final previousTopic = _onDemandCameraTopic;
+    setState(() => _page = page);
+    _updateCameraSubscription(previousTopic);
+  }
+
+  void _selectCamera(_CameraView camera) {
+    if (_cameraView == camera) return;
+    final previousTopic = _onDemandCameraTopic;
+    setState(() => _cameraView = camera);
+    _updateCameraSubscription(previousTopic);
+  }
+
+  void _updateCameraSubscription(String? previousTopic) {
+    final topic = _onDemandCameraTopic;
+    if (previousTopic == topic) return;
+    _onDemandCameraFrame = null;
+    if (previousTopic != null) _lastSeen.remove(previousTopic);
+    if (_connection != 'Connected') return;
+    if (previousTopic != null) _unsubscribeTopic(previousTopic);
+    if (topic != null) _subscribeTopic(topic);
   }
 
   Future<void> _closeWebSocket(WebSocketChannel channel) async {
@@ -491,6 +569,8 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
         _measuredSpeed = null;
         _navigationState = null;
         _cycleState = null;
+        _onDemandCameraFrame = null;
+        _lastSeen.removeWhere((topic, _) => _onDemandCameraTopics.contains(topic));
         _resetSpeedControl();
       });
       final channel = widget.connect(Uri.parse('ws://127.0.0.1:9090'));
@@ -507,20 +587,25 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
         'topic': '/manual_goal_pose',
         'type': topicTypes['/manual_goal_pose'],
       }));
+      channel.sink.add(jsonEncode({
+        'op': 'advertise',
+        'topic': _personCommandTopic,
+        'type': 'geometry_msgs/msg/PoseStamped',
+      }));
       _wsSubscription = channel.stream.listen(
         _onMessage,
         onError: (Object error) {
           _log('rosbridge', 'WebSocket disconnected: $error');
           if (mounted) setState(() {
             _connection = 'Disconnected';
-            _pickingGoal = false;
+            _mapSelection = _MapSelection.none;
             _resetSpeedControl();
           });
         },
         onDone: () {
           if (mounted) setState(() {
             _connection = 'Disconnected';
-            _pickingGoal = false;
+            _mapSelection = _MapSelection.none;
             _resetSpeedControl();
           });
         },
@@ -572,21 +657,29 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
       final topic = event['topic'];
       final message = event['msg'];
       if (topic is! String || message is! Map) return;
+      if (_onDemandCameraTopics.contains(topic) && topic != _onDemandCameraTopic) return;
       if (topic == '/map') {
         _acceptMap(message);
         return;
       }
       final msg = Map<String, dynamic>.from(message);
       Uint8List? bytes;
-      if (topic.endsWith('/compressed') && msg['data'] is String) {
-        bytes = base64Decode(msg['data'] as String);
+      if (topic.endsWith('/compressed')) {
+        final encoded = msg['data'];
+        if (encoded is! String || encoded.isEmpty) return;
+        bytes = base64Decode(encoded);
       }
       if (!mounted) return;
       setState(() {
         _lastSeen[topic] = DateTime.now();
         switch (topic) {
-          case '/dashboard_camera/image/compressed':
+          case surveillanceCameraTopic:
             _camera = bytes;
+            break;
+          case robotCameraTopic:
+          case southwestCameraTopic:
+          case southeastCameraTopic:
+            _onDemandCameraFrame = bytes;
             break;
           case '/yolo/annotated/compressed':
             _annotated = bytes;
@@ -598,9 +691,18 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
           case '/person_map':
             _personOnMap = _mapCoordinates(msg, msg['point']);
             break;
+          case _actorMapTopic:
+            _actorOnMap = _mapCoordinates(msg, msg['point']);
+            break;
+          case _personStatusTopic:
+            final status = msg['data'];
+            _personStatus = status is String ? status : null;
+            break;
           case '/goal_pose':
           case '/manual_goal_pose':
+          case _personApproachTopic:
             if (topic == '/goal_pose' && _awaitingManualGoal) break;
+            if (topic == _personApproachTopic) _awaitingManualGoal = false;
             final pose = msg['pose'];
             _navigationGoal = _mapCoordinates(msg, pose is Map ? pose['position'] : null);
             break;
@@ -674,22 +776,22 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
   }
 
   Future<void> _editRepoPath(BuildContext dialogContext) async {
-    final ctrl = TextEditingController(text: _repoPath);
+    var draft = _repoPath;
     final next = await showDialog<String>(
       context: dialogContext,
       builder: (context) => AlertDialog(
         title: const Text('ROS workspace path'),
-        content: TextField(
-          controller: ctrl,
+        content: TextFormField(
+          initialValue: _repoPath,
+          onChanged: (value) => draft = value,
           decoration: const InputDecoration(labelText: 'Folder containing env.sh'),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(context, ctrl.text.trim()), child: const Text('Save')),
+          FilledButton(onPressed: () => Navigator.pop(context, draft.trim()), child: const Text('Save')),
         ],
       ),
     );
-    ctrl.dispose();
     if (next == null || next.isEmpty || !mounted) return;
     setState(() => _repoPath = next);
   }
@@ -748,7 +850,7 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
                     child: ChoiceChip(
                       label: Text(pages[index].$1),
                       selected: _page == index,
-                      onSelected: (_) => setState(() => _page = index),
+                      onSelected: (_) => _selectPage(index),
                     ),
                   ),
                 )),
@@ -802,7 +904,7 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
                 color: _page == i ? mint : ink,
                 fontWeight: _page == i ? FontWeight.w700 : FontWeight.w500,
               )),
-              onTap: () => setState(() => _page = i),
+              onTap: () => _selectPage(i),
             ),
           ),
         ),
@@ -845,9 +947,8 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
         return _overviewPage();
       case 1:
         return _launcherPage();
-      case 2:
-        return _videoPage(_camera, 'SURVEILLANCE FEED', '/dashboard_camera/image/compressed',
-            'Waiting for camera frames. Check the Simulation log.');
+      case _cameraPageIndex:
+        return _cameraPage();
       case 3:
         return _yoloLitePage();
       case 4:
@@ -954,7 +1055,7 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
           Wrap(spacing: 10, runSpacing: 10, children: [
             FilledButton.icon(onPressed: _startingAll ? null : () => unawaited(_startAll()),
                 icon: const Icon(Icons.play_arrow_rounded), label: const Text('Start missing services')),
-            OutlinedButton.icon(onPressed: () => setState(() => _page = 1),
+            OutlinedButton.icon(onPressed: () => _selectPage(1),
                 icon: const Icon(Icons.terminal_rounded), label: const Text('Open launcher')),
           ]),
         ])),
@@ -991,12 +1092,12 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
     const SizedBox(height: 14),
     Wrap(spacing: 10, runSpacing: 10, children: [
       FilledButton.icon(
-        onPressed: _startingAll || _stoppingAll ? null : () => unawaited(_startAll()),
+        onPressed: _startingAll || _stoppingAll || _resettingSimulation ? null : () => unawaited(_startAll()),
         icon: const Icon(Icons.play_arrow_rounded),
         label: Text(_startingAll ? 'Starting...' : 'Start all / detect existing'),
       ),
       OutlinedButton.icon(
-        onPressed: _startingAll || _stoppingAll ? null : () => unawaited(_stopAll()),
+        onPressed: _startingAll || _stoppingAll || _resettingSimulation ? null : () => unawaited(_stopAll()),
         icon: const Icon(Icons.stop_circle_outlined), label: const Text('Stop my processes'),
       ),
     ]),
@@ -1017,10 +1118,10 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
         _badge(_states[key]!, _states[key] == 'Running' || _states[key] == 'External'
             ? mint : _states[key] == 'Error' ? red : yellow),
         const SizedBox(width: 10),
-        IconButton(tooltip: 'Start', onPressed: _states[key] == 'External' ||
+        IconButton(tooltip: 'Start', onPressed: _resettingSimulation || _states[key] == 'External' ||
               _processes.containsKey(key) ? null : () => unawaited(_startService(key)),
             icon: const Icon(Icons.play_arrow_rounded, color: mint)),
-        IconButton(tooltip: 'Stop owned process', onPressed: _processes.containsKey(key)
+        IconButton(tooltip: 'Stop owned process', onPressed: !_resettingSimulation && _processes.containsKey(key)
             ? () => unawaited(_stopService(key)) : null,
             icon: const Icon(Icons.stop_rounded, color: red)),
         IconButton(tooltip: 'View logs', onPressed: () => setState(() => _selectedLog = key),
@@ -1055,13 +1156,30 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
     ))),
   ]));
 
-  Widget _videoPage(Uint8List? bytes, String title, String topic, String placeholder) =>
-      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        _sectionTitle(title, topic),
-        Row(children: [
-          _badge(_active(topic) ? 'LIVE FEED' : 'AWAITING SIGNAL', _active(topic) ? mint : yellow),
-          const SizedBox(width: 12),
-          const Text('Image stream via ROSBridge • JPEG', style: TextStyle(color: muted, fontSize: 12)),
+  Widget _cameraPage() {
+    final view = _cameraView;
+    final topic = view.topic;
+    final bytes = view == _CameraView.overhead ? _camera : _onDemandCameraFrame;
+    final live = _connection == 'Connected' && bytes != null && _active(topic);
+    final status = live ? 'LIVE FEED' : (bytes == null ? 'AWAITING SIGNAL' : 'LAST FRAME');
+    final placeholder = view == _CameraView.robot
+        ? 'Waiting for the TurtleBot camera. The feed starts after the robot spawns.'
+        : 'Waiting for frames from this camera. Check the Simulation log.';
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        _sectionTitle('Camera feeds', view.description),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          for (final camera in _CameraView.values)
+            ChoiceChip(
+              label: Text(camera.label),
+              selected: view == camera,
+              onSelected: (_) => _selectCamera(camera),
+            ),
+        ]),
+        const SizedBox(height: 10),
+        Wrap(spacing: 12, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          _badge(status, live ? mint : yellow),
+          Text(topic, style: const TextStyle(color: muted, fontSize: 12)),
         ]),
         const SizedBox(height: 16),
         Expanded(child: _box(child: SizedBox.expand(child: bytes == null
@@ -1072,15 +1190,16 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
                     textAlign: TextAlign.center, style: const TextStyle(color: muted))),
               ]))
             : ClipRRect(borderRadius: BorderRadius.circular(10), child: InteractiveViewer(
+                key: ValueKey(topic),
                 minScale: .6, maxScale: 5,
                 child: Image.memory(bytes, gaplessPlayback: true,
                     fit: BoxFit.contain, width: double.infinity, height: double.infinity),
               ))))),
       ]);
+  }
 
   Widget _yoloLitePage() {
-    const cameraTopic = '/dashboard_camera/image/compressed';
-    final cameraLive = _active(cameraTopic) && _camera != null;
+    final cameraLive = _active(surveillanceCameraTopic) && _camera != null;
     final annotatedLive = _active('/yolo/annotated/compressed') && _annotated != null;
     final displayedFrame = annotatedLive ? _annotated : _camera ?? _annotated;
     final activityLive = _active('/person_activity') && _activity.isNotEmpty;
@@ -1268,7 +1387,10 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
       itemBuilder: (context, index) {
         final topic = topics[index];
         final seen = _lastSeen[topic];
-        final status = topicStatus(topic, seen, DateTime.now(), _connection == 'Connected');
+        final connected = _connection == 'Connected';
+        final status = _onDemandCameraTopics.contains(topic) && connected
+            ? 'ON DEMAND'
+            : topicStatus(topic, seen, DateTime.now(), connected);
         final color = switch (status) {
           'LIVE' || 'AVAILABLE' || 'LOCALIZED' => mint,
           'DELAYED' || 'DISCONNECTED' => yellow,
@@ -1289,7 +1411,8 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
   void _sendMapGoal(Offset? goal) {
     final channel = _channel;
     if (channel == null || _connection != 'Connected' || _amcl == null ||
-        _resetRequestId != null) return;
+        _resetRequestId != null || _resettingSimulation || _personWalking) return;
+    final movePerson = _mapSelection == _MapSelection.person;
     final messenger = _messengerKey.currentState;
     messenger?.hideCurrentSnackBar();
     if (goal == null) {
@@ -1298,7 +1421,7 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
     }
     channel.sink.add(jsonEncode({
       'op': 'publish',
-      'topic': '/manual_goal_pose',
+      'topic': movePerson ? _personCommandTopic : '/manual_goal_pose',
       'msg': {
         'header': {'frame_id': 'map'},
         'pose': {
@@ -1308,20 +1431,28 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
       },
     }));
     setState(() {
-      _pickingGoal = false;
-      _awaitingManualGoal = false;
-      _navigationGoal = goal;
+      _mapSelection = _MapSelection.none;
+      if (movePerson) {
+        _personStatus = 'Checking the person destination…';
+      } else {
+        _awaitingManualGoal = false;
+        _navigationGoal = goal;
+        _personStatus = null;
+      }
     });
-    messenger?.showSnackBar(const SnackBar(content: Text('Goal sent to the planner.')));
+    if (!movePerson) {
+      messenger?.showSnackBar(const SnackBar(content: Text('Goal sent to the planner.')));
+    }
   }
 
   void _resetRobot() {
     final channel = _channel;
-    if (channel == null || _connection != 'Connected' || _resetRequestId != null || _stoppingAll) return;
+    if (channel == null || _connection != 'Connected' || _resetRequestId != null ||
+        _stoppingAll || _resettingSimulation || _personWalking) return;
     final id = 'reset-robot-${++_resetRequestCount}';
     setState(() {
       _resetRequestId = id;
-      _pickingGoal = false;
+      _mapSelection = _MapSelection.none;
     });
     _resetTimeout = Timer(const Duration(seconds: 68), () {
       if (_resetRequestId == id) {
@@ -1334,6 +1465,38 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
     }));
   }
 
+  Future<void> _resetSimulation() async {
+    if (!_canResetSimulation) return;
+    final generation = ++_launchGeneration;
+    setState(() {
+      _resettingSimulation = true;
+      _mapSelection = _MapSelection.none;
+    });
+    try {
+      await _stopService('simulation');
+      if (!mounted || generation != _launchGeneration) return;
+      if (_processes.containsKey('simulation')) {
+        _log('simulation', 'The previous simulation did not exit. Check its log.');
+        return;
+      }
+      setState(() {
+        _map = _amcl = _planned = _smoothed = null;
+        _personOnMap = _actorOnMap = _navigationGoal = null;
+        _camera = _onDemandCameraFrame = _annotated = null;
+        _personStatus = _cycleState = _navigationState = null;
+        _mapRequestId = null;
+        _measuredSpeed = null;
+        _awaitingManualGoal = false;
+        _lastSeen.clear();
+        _activity.clear();
+        _resetSpeedControl();
+      });
+      await _startService('simulation');
+    } finally {
+      if (mounted) setState(() => _resettingSimulation = false);
+    }
+  }
+
   void _finishRobotReset(bool success, String message) {
     if (!mounted) return;
     _resetTimeout?.cancel();
@@ -1343,6 +1506,7 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
         _planned = null;
         _smoothed = null;
         _navigationGoal = null;
+        _personStatus = null;
         _awaitingManualGoal = true;
         _lastSeen.remove('/planned_path');
         _lastSeen.remove('/smoothed_path');
@@ -1474,7 +1638,8 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
       _ => null,
     };
     final status = _connection == 'Connected' ? switch (_navigationState) {
-      'goal_reached' => cycleStatus == null ? 'Goal reached. Set a new goal to move again.' : null,
+      'goal_reached' => cycleStatus == null && !_personWalking
+          ? 'Goal reached. Set a new goal to move again.' : null,
       'waiting_for_goal' => 'Waiting for a navigation goal.',
       'paused' => 'Route paused. Apply a positive speed to resume.',
       'waiting_for_localization' => 'Waiting for localization.',
@@ -1525,43 +1690,72 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
   }
 
   Widget _mapPage() {
-    final person = _connection == 'Connected' && _active('/person_map') ? _personOnMap : null;
+    final connected = _connection == 'Connected';
+    final actor = connected && _active(_actorMapTopic) ? _actorOnMap : null;
+    final cameraPerson = connected && _active('/person_map') ? _personOnMap : null;
+    final manualPerson = _personWalking || _cycleState == 'approaching_placed_person' ||
+        _cycleState == 'person_visited';
+    final useActor = actor != null && (manualPerson || cameraPerson == null);
+    final person = useActor ? actor : cameraPerson;
     final goal = _navigationGoal;
+    final canSelect = connected && _map != null && _amcl != null && !_personWalking &&
+        !_resettingSimulation && !_stoppingAll && _resetRequestId == null;
+    final instruct = switch (_mapSelection) {
+      _MapSelection.robot => 'Click a free cell to send the robot there.',
+      _MapSelection.person => 'Click free floor for the person to walk to and stay.',
+      _MapSelection.none => _personStatus ?? switch (_cycleState) {
+          'person_preparing' => 'Stopping the robot for the person move.',
+          'person_walking' => 'The person is walking. The robot is waiting.',
+          'approaching_placed_person' => 'The person is staying. The robot is approaching.',
+          'person_visited' => 'The robot reached the approach point.',
+          _ => _amcl == null
+              ? 'Waiting for the robot to localize.'
+              : 'Choose a robot goal or move the person.',
+        },
+    };
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-    _sectionTitle('Navigation map', 'Live camera position and robot routes'),
+    _sectionTitle('Navigation map', 'Person position and robot routes'),
     Wrap(spacing: 14, runSpacing: 4, children: [
       const Text('Red dashed · Planned', style: TextStyle(color: red, fontSize: 12)),
       const Text('Green solid · Smoothed',
           style: TextStyle(color: smoothRouteColor, fontSize: 12)),
       const Text('Blue circle · Robot', style: TextStyle(color: sky, fontSize: 12)),
-      Text(person == null ? 'Live person · No recent camera detection'
-          : 'Orange diamond · Live person ${_meters(person)}',
+      Text(person == null ? 'Live person · Waiting for position'
+          : 'Orange diamond · ${useActor ? 'Gazebo person' : 'Live person'} ${_meters(person)}',
           style: const TextStyle(color: personMarkColor, fontSize: 12)),
       Text(goal == null ? 'Navigation goal · Waiting' : 'Cross · Last navigation goal ${_meters(goal)}',
           style: const TextStyle(color: mint, fontSize: 12)),
     ]),
     Wrap(spacing: 12, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
       OutlinedButton(
-        onPressed: _map == null || _amcl == null || _connection != 'Connected' || _resetRequestId != null
-            ? null : () => setState(() => _pickingGoal = !_pickingGoal),
-        child: Text(_pickingGoal ? 'Cancel goal selection' : 'Set navigation goal'),
+        onPressed: canSelect ? () => setState(() => _mapSelection =
+            _mapSelection == _MapSelection.robot ? _MapSelection.none : _MapSelection.robot) : null,
+        child: Text(_mapSelection == _MapSelection.robot ? 'Cancel goal selection' : 'Set navigation goal'),
       ),
       OutlinedButton(
-        onPressed: _connection != 'Connected' || _map == null || _resetRequestId != null || _stoppingAll
-            ? null : _resetRobot,
+        onPressed: canSelect && actor != null ? () => setState(() => _mapSelection =
+            _mapSelection == _MapSelection.person ? _MapSelection.none : _MapSelection.person) : null,
+        child: Text(_mapSelection == _MapSelection.person ? 'Cancel person placement' : 'Move person'),
+      ),
+      OutlinedButton(
+        onPressed: connected && _map != null && !_personWalking && !_resettingSimulation &&
+            !_stoppingAll && _resetRequestId == null ? _resetRobot : null,
         child: Text(_resetRequestId == null ? 'Reset robot' : 'Resetting robot…'),
       ),
-      Text(
-        _pickingGoal
-            ? 'Click a free cell to send the robot there.'
-            : _amcl == null
-                ? 'Waiting for the robot to localize.'
-                : _awaitingManualGoal
-                    ? 'Select a new goal to test the planned and smoothed paths.'
-                    : 'The person marker follows camera detections. The robot gets an approach goal when the person stands still.',
-        style: const TextStyle(color: muted, fontSize: 12),
+      Tooltip(
+        message: _states['simulation'] == 'External'
+            ? 'Restart the simulation from its terminal.'
+            : 'Restart Gazebo and restore the starting scene.',
+        child: OutlinedButton(
+          onPressed: _canResetSimulation ? () => unawaited(_resetSimulation()) : null,
+          child: Text(_resettingSimulation ? 'Resetting simulation…' : 'Reset simulation'),
+        ),
       ),
     ]),
+    Padding(
+      padding: const EdgeInsets.only(top: 5),
+      child: Text(instruct, style: const TextStyle(color: muted, fontSize: 12)),
+    ),
     _robotSpeedControl(),
     const SizedBox(height: 12),
     Expanded(child: _box(child: _map == null
@@ -1577,7 +1771,7 @@ class _SurveillanceDashboardState extends State<SurveillanceDashboard>
               minScale: .5, maxScale: 7,
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onTapUp: _pickingGoal
+                onTapUp: canSelect && _mapSelection != _MapSelection.none
                     ? (tap) => _sendMapGoal(painter.goalAt(tap.localPosition, size))
                     : null,
                 child: SizedBox.fromSize(

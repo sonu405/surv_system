@@ -10,6 +10,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 from nav_msgs.msg import OccupancyGrid, Path
+from std_msgs.msg import Empty
 from std_srvs.srv import SetBool
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 import tf2_ros
@@ -251,6 +252,8 @@ class PlannerNode(Node):
         self.goal_sub = self.create_subscription(
             PoseStamped, goal_topic, self.goal_callback, 10)
         self.create_subscription(PoseStamped, '/manual_goal_pose', self.manual_goal_callback, 10)
+        self.create_subscription(PoseStamped, '/person_approach_goal', self.manual_goal_callback, 10)
+        self.create_subscription(Empty, '/surveillance/person/cancel_robot_route', self.on_person_move, 10)
         self.create_service(SetBool, '~/reset_hold', self.on_reset_hold)
         # Also subscribe to /yolo_pose in case perception sends there
         if goal_topic != '/yolo_pose':
@@ -365,6 +368,10 @@ class PlannerNode(Node):
             self.cancel_route('Route cleared for robot reset.')
         response.success = True
         return response
+
+    def on_person_move(self, _msg):
+        self.pending_goal = None
+        self.cancel_route('Route cleared while the person walks to a new location.')
 
     def manual_goal_callback(self, msg: PoseStamped):
         if not self.reset_hold:

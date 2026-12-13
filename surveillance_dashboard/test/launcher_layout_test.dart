@@ -90,6 +90,75 @@ void main() {
     }, createFile: (_) => _MissingWorkspaceFile());
   });
 
+  testWidgets('Camera page switches all four feeds and streams extra views on demand', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final channel = _BridgeChannel();
+    const overhead = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQ0bABAADMAHm9FcOvAAAAAElFTkSuQmCC';
+    const robot = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4wSUHAAKOAPGpWvKOAAAAAElFTkSuQmCC';
+    Map<String, dynamic> cameraSubscription(String topic) =>
+        channel.sink.requests.lastWhere((request) => request['topic'] == topic);
+    void expectFrame(String encoded) {
+      final image = tester.widget<Image>(find.byType(Image));
+      expect((image.image as MemoryImage).bytes, base64Decode(encoded));
+    }
+
+    await IOOverrides.runZoned(() async {
+      await tester.pumpWidget(SurveillanceDashboard(connect: (_) => channel));
+      await tester.pump();
+      await tester.tap(find.text('Camera'));
+      await tester.pump();
+      const extraTopics = {robotCameraTopic, southwestCameraTopic, southeastCameraTopic};
+      expect(channel.sink.requests.any((request) => extraTopics.contains(request['topic'])), isFalse);
+      channel.publish(surveillanceCameraTopic, {'data': overhead});
+      await tester.pump();
+      expectFrame(overhead);
+
+      await tester.tap(find.text('Robot camera'));
+      await tester.pump();
+      expect(cameraSubscription(robotCameraTopic)['op'], 'subscribe');
+      expect(find.textContaining('Waiting for the TurtleBot camera'), findsOneWidget);
+      channel.publish(robotCameraTopic, {'data': robot});
+      await tester.pump();
+      expectFrame(robot);
+      expect(find.text('LIVE FEED'), findsOneWidget);
+
+      await tester.tap(find.text('Map'));
+      await tester.pump();
+      expect(cameraSubscription(robotCameraTopic)['op'], 'unsubscribe');
+      await tester.tap(find.text('Camera'));
+      await tester.pump();
+      expect(cameraSubscription(robotCameraTopic)['op'], 'subscribe');
+      expect(find.textContaining('Waiting for the TurtleBot camera'), findsOneWidget);
+
+      await tester.tap(find.text('Southwest shed'));
+      await tester.pump();
+      expect(cameraSubscription(robotCameraTopic)['op'], 'unsubscribe');
+      expect(cameraSubscription(southwestCameraTopic)['op'], 'subscribe');
+      channel.publish(southwestCameraTopic, {'data': overhead});
+      await tester.pump();
+      expectFrame(overhead);
+
+      await tester.tap(find.text('Southeast building'));
+      await tester.pump();
+      expect(cameraSubscription(southwestCameraTopic)['op'], 'unsubscribe');
+      expect(cameraSubscription(southeastCameraTopic)['op'], 'subscribe');
+      channel.publish(southeastCameraTopic, {'data': robot});
+      channel.publish(southwestCameraTopic, {'data': overhead});
+      await tester.pump();
+      expectFrame(robot);
+
+      await tester.tap(find.text('Overhead camera'));
+      await tester.pump();
+      expect(cameraSubscription(southeastCameraTopic)['op'], 'unsubscribe');
+      expectFrame(overhead);
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      unawaited(channel.incoming.close());
+    }, createFile: (_) => _MissingWorkspaceFile());
+  });
+
   testWidgets('Launcher lays out its console in a scrolling page', (
     tester,
   ) async {
@@ -273,6 +342,53 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       unawaited(channel.incoming.close());
       await tester.pump();
+    }, createFile: (_) => _MissingWorkspaceFile());
+  });
+
+  testWidgets('Map sends a separate person goal and shows placement progress', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final channel = _BridgeChannel();
+    await IOOverrides.runZoned(() async {
+      await tester.pumpWidget(SurveillanceDashboard(connect: (_) => channel));
+      await tester.pump();
+      await tester.tap(find.text('Map').last);
+      const header = {'frame_id': 'map'};
+      channel.publish('/map', {
+        'header': header,
+        'info': {'width': 4, 'height': 4, 'resolution': 1.0},
+        'data': List<int>.filled(16, 0),
+      });
+      channel.publish('/amcl_pose', {'header': header});
+      channel.publish('/surveillance/person/map_pose', {
+        'header': header, 'point': {'x': 1.5, 'y': 1.5},
+      });
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Gazebo person (1.50, 1.50)'), findsOneWidget);
+      expect(find.text('Reset simulation'), findsOneWidget);
+
+      await tester.tap(find.text('Move person'));
+      await tester.pump();
+      final map = find.byWidgetPredicate((widget) =>
+          widget is CustomPaint && widget.painter is OccupancyPainter);
+      await tester.tap(map);
+      await tester.pump();
+      final command = channel.sink.requests.singleWhere(
+          (msg) => msg['op'] == 'publish' && msg['topic'] == '/manual_person_goal');
+      expect(command['msg']['header']['frame_id'], 'map');
+      expect(command['msg']['pose']['position']['x'], isA<num>());
+      expect(channel.sink.requests.where(
+          (msg) => msg['op'] == 'publish' && msg['topic'] == '/manual_goal_pose'), isEmpty);
+      expect(find.text('Checking the person destination…'), findsOneWidget);
+
+      channel.publish('/surveillance_cycle/state', {'data': 'person_walking'});
+      channel.publish('/surveillance_cycle/person_status', {'data': 'The person is walking. The robot is waiting.'});
+      await tester.pumpAndSettle();
+      expect(find.text('The person is walking. The robot is waiting.'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      unawaited(channel.incoming.close());
     }, createFile: (_) => _MissingWorkspaceFile());
   });
 

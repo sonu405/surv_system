@@ -84,7 +84,25 @@ ros2 launch rosbridge_server rosbridge_websocket_launch.xml
 1. **Video and detection.** Gazebo renders the overhead camera. `ros_gz_image` publishes JPEG frames on `/dashboard_camera/image/compressed`, which YOLO and Flutter both read. YOLO publishes annotated frames on `/yolo/annotated/compressed` and labels on `/person_activity`. Camera calibration projects the bottom of the detected person box onto the arena floor. The resulting live map point is published on `/person_map`.
 2. **Localization and planning.** Nav2 publishes the occupancy grid on `/map` and AMCL estimates the robot's pose. A* plans around obstacles and publishes `/planned_path`. The smoother publishes `/smoothed_path` after checking that the spline clears obstacles. The MPC follower requests velocity and the velocity guard checks lidar, map clearance, and recent measurements before publishing `/cmd_vel`.
 3. **Automatic visits.** The person starts at map position **(6.8, 4.7) m**. The robot follows a route to a point about 1.5 m south of the person. When the controller confirms arrival, Gazebo moves the person to **(9.2, 4.7) m** and the person stands there. The robot waits for the stop, approaches again, then returns to its starting point at **(0, 0) m**. The Map page displays the person's location and the robot's approach goal separately.
-4. **Dashboard controls.** The Map page shows planned and smoothed paths, estimated robot location, and measured speed. Enter a speed limit and apply it to change the controller setting. A speed of zero pauses driving. Gazebo and the velocity guard can reduce the measured speed below the requested limit. **Set navigation goal** switches to manual navigation. **Reset robot** clears the route and returns the robot to its original pose for manual testing. Restart the simulation to run the automatic sequence again.
+4. **Dashboard controls.** The Map page shows planned and smoothed paths, estimated robot location, and measured speed. Enter a speed limit and apply it to change the controller setting. A speed of zero pauses driving. The simulator drive tops out at 0.50 m/s. With 0.50 m/s selected, the controller targets about 0.48 m/s on clear straight sections and slows for turns, obstacles, and arrival. **Set navigation goal** switches to manual navigation. **Reset robot** clears the route and returns the robot to its original pose for manual testing. **Reset simulation** restarts the simulation started by the dashboard, restores both starting poses, and starts the automatic sequence again.
+
+The **Camera** page offers four views:
+
+| View | ROS topic |
+| --- | --- |
+| **Overhead camera** | `/dashboard_camera/image/compressed` |
+| **Robot camera** | `/rgbd_camera/image/compressed` |
+| **Southwest shed** | `/cam_shed_sw/image/compressed` |
+| **Southeast building** | `/cam_building_se/image/compressed` |
+
+The robot camera starts after the TurtleBot spawns. The dashboard requests one extra feed at a time while the corresponding view is open. YOLO continues to use the overhead camera when you switch views.
+
+### Move the person from the map
+
+1. Open **Map** and select **Move person** once the robot has localized.
+2. Click a free location. The robot stops while the person walks there along the occupancy map. If the route has insufficient clearance, choose another point.
+3. Once Gazebo confirms the person is standing at that location, the robot follows the planned and smoothed path to a nearby approach point. The person stays there until moved again. The Map uses the Gazebo position during this operation, including outside the overhead camera's field of view.
+4. Select **Reset simulation** to restore the starting scene. If you launched the simulation in its own terminal, stop and relaunch it there.
 
 The stop coordinates are set by `ACTOR_STAND_XY` and `ACTOR_SECOND_XY` in [the world generator](src/surveillance_sim/scripts/generate_world.py). They are Gazebo world coordinates. After editing them, regenerate the assets and restart the simulation. Keep the lane south of each stop clear for the robot's approach.
 
@@ -138,7 +156,7 @@ From the repository root:
 
 ```bash
 source env.sh
-python -m pytest -q src/surveillance_sim/test/test_navigation_map.py src/control/test/test_velocity_guard.py src/path_planning/test/test_pipeline.py
+python -m pytest -q src/surveillance_sim/test/test_navigation_map.py src/control/test/test_mpc_speed.py src/control/test/test_velocity_guard.py src/path_planning/test/test_pipeline.py
 ```
 
 In the dashboard directory:

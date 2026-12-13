@@ -24,7 +24,7 @@ class MPC:
             X[k+1, 2] = X[k, 2] + w * self.dt
         return X
 
-    def _cost_and_gradient(self, U, x0, refs):
+    def _cost_and_gradient(self, U, x0, refs, reference_speed):
         states = self._predict(x0, U)
         errors = states[1:] - refs[1:]
         errors[:, 2] = wrap(errors[:, 2])
@@ -34,13 +34,15 @@ class MPC:
         controls = U.reshape(self.N, 2)
         v, w = controls.T
         coupling = v * w
+        velocity_error = controls.copy()
+        velocity_error[:, 0] -= reference_speed
         cost = (np.sum(errors * state_weights)
-                + np.sum((controls @ self.R) * controls)
+                + np.sum((velocity_error @ self.R) * velocity_error)
                 + self.W_c * (coupling @ coupling))
 
         state_gradient = errors @ (self.Q + self.Q.T)
         state_gradient[-1] = errors[-1] @ (self.P + self.P.T)
-        gradient = controls @ (self.R + self.R.T)
+        gradient = velocity_error @ (self.R + self.R.T)
         gradient[:, 0] += 2.0 * self.W_c * coupling * w
         gradient[:, 1] += 2.0 * self.W_c * coupling * v
 
@@ -79,8 +81,14 @@ class MPC:
         dynamic_v_max = max(self.v_min, dynamic_v_max)
         dynamic_bds = [(self.v_min, dynamic_v_max), (-self.w_max, self.w_max)] * self.N
 
+        # The distance between successive references sets the cruise,
+        # cornering, and stopping speeds already selected by the follower.
+        reference_speed = np.linalg.norm(np.diff(refs[:, :2], axis=0), axis=1) / self.dt
+        alignment = max(0.0, np.cos(heading_error))
+        reference_speed = np.minimum(reference_speed * alignment, dynamic_v_max)
+
         t_start = time.perf_counter()
-        res = minimize(self._cost_and_gradient, self._u0, args=(x0, refs),
+        res = minimize(self._cost_and_gradient, self._u0, args=(x0, refs, reference_speed),
                        method='SLSQP', jac=True, bounds=dynamic_bds,
                        options={'maxiter': 50, 'ftol': 1e-4})
         solve_time = time.perf_counter() - t_start

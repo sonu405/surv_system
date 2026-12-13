@@ -96,6 +96,18 @@ def generate_launch_description():
         respawn_delay=2.0,
     )
 
+    # Activate the side cameras only when a ROS client requests them.
+    side_camera_bridge = Node(
+        package='ros_gz_image',
+        executable='image_bridge',
+        name='side_camera_bridge',
+        arguments=['/cam_shed_sw/image', '/cam_building_se/image'],
+        parameters=[{'qos': 'sensor_data', 'lazy': True}],
+        output='screen',
+        respawn=True,
+        respawn_delay=2.0,
+    )
+
     # Publishes the robot_description topic that the spawn step reads,
     # plus the TF between the robot's links.
     robot_state_publisher = Node(
@@ -208,12 +220,16 @@ def generate_launch_description():
             arguments=[
                 '/surveillance/person/target@std_msgs/msg/Int32]gz.msgs.Int32',
                 '/surveillance/person/at_stop@std_msgs/msg/Int32[gz.msgs.Int32',
+                '/surveillance/person/walk_route@geometry_msgs/msg/PoseArray]gz.msgs.Pose_V',
+                '/surveillance/person/actor_pose@geometry_msgs/msg/Pose[gz.msgs.Pose',
             ],
         )
         cycle = Node(
             package='surveillance_sim', executable='navigation_cycle', output='screen',
             parameters=[{
                 'use_sim_time': True,
+                'world_origin': [float(ROBOT_POSE['x']), float(ROBOT_POSE['y'])],
+                'route_clearance': ROUTE_CLEARANCE,
                 'first_person': [
                     float(actor_plugin.findtext('first_x')) - float(ROBOT_POSE['x']),
                     float(actor_plugin.findtext('first_y')) - float(ROBOT_POSE['y']),
@@ -236,6 +252,7 @@ def generate_launch_description():
         gazebo,
         gazebo_gui,
         camera_bridge,
+        side_camera_bridge,
         robot_state_publisher,
         localization,
         controller,
